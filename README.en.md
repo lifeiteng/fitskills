@@ -51,6 +51,14 @@ Add data or dumped tensors as you get them; no need to retype the command.
 
 `fit-bitexact` in practice: DeepSeek V4.1 inference on NVIDIA GPU aligned to Mac Studio (Apple M5 Ultra), compared against a reference implementation: 4 full records, 2.3 billion values, 0 bits differ; after the fixes, prefill got about 2% faster. Full story in the [WeChat article](https://mp.weixin.qq.com/s/9Fvh3UuxGfa8xDVZ1rQEag).
 
+### Training optimization and stability
+
+| Command | What it does |
+|---|---|
+| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | Systematic PyTorch GPU training optimization playbook covering throughput, VRAM budgeting, dynamic-shape `torch.compile`, and multi-day run resilience (does not cover hyperparameter or optimizer choice). Proceeds in dependency order: 4-bucket measurement & AB/BA → supervision check → zero-stall data pipeline → BF16 hygiene & Tensor Core geometry → 4-tier budgeted checkpointing & quadratic caps → selective dynamic `torch.compile` (`num_threads`, `CantSplit`, SDPA 65535 cures) → batched GPU eval, CUDA-graph resume & resilient auto-resume. Ships four standalone templates: `bench_ab.py`, `audit_bf16.py`, `probe_compile.py`, `probe_memory.py` |
+
+`fit-trainopt` in practice: on a 482M-total / 9.84M-trainable variable-shape multi-task model on one 96 GB RTX PRO 6000, FP32 activation share dropped from 27.8% to 16.1%, loader wait fell to 0.12–0.16 ms (<0.02%), online eval dropped from 483 s to ~120 s, and 4-tier dynamic checkpointing held zero OOM while widening the trainable backbone 1.67× at the same step time and lower peak VRAM.
+
 ## Roadmap
 
 These skills are being prepared and not released yet:
@@ -72,10 +80,14 @@ WeChat official account: Generative AI
 ```
 skills/
 ├── fit/                    # entry point and dispatcher
-└── fit-bitexact/
-    ├── SKILL.md            # roadmap, comparison criteria, handoff contract
-    ├── references/         # target-side fixes, reference-side modeling, root-cause cheatsheet
-    └── templates/          # compare.py, dump_hooks.py, probe_gemm.py
+├── fit-bitexact/
+│   ├── SKILL.md            # roadmap, comparison criteria, handoff contract
+│   ├── references/         # target-side fixes, reference-side modeling, root-cause cheatsheet
+│   └── templates/          # compare.py, dump_hooks.py, probe_gemm.py
+└── fit-trainopt/
+    ├── SKILL.md            # S0–S6 roadmap, triage table, acceptance rules
+    ├── references/         # compile & precision, memory & pipeline, root-cause cheatsheet
+    └── templates/          # bench_ab.py, audit_bf16.py, probe_compile.py, probe_memory.py
 ```
 
 ## License

@@ -1,6 +1,6 @@
 ---
 name: fit
-description: Entry point and dispatcher for fitskills. The user types /fit followed by their situation and question; this skill decides which fit- skill to use and in what order. Covers ML and LLM engineering problems such as results that disagree between two GPUs or two inference engines, training/inference mismatch, MoE routing picking the wrong experts, and regression checks after kernel changes. Use it whenever it is unclear which fit- skill applies.
+description: Entry point and dispatcher for fitskills. The user types /fit followed by their situation and question; this skill decides which fit- skill to use and in what order. Covers ML and LLM engineering problems such as results that disagree between two GPUs or two inference engines, training/inference mismatch, MoE routing picking the wrong experts, regression checks after kernel changes, and PyTorch GPU training optimization (slow steps, low GPU utilization, dynamic-shape OOMs, torch.compile/Inductor CantSplit or recompile storms, BF16 activation leaks, slow online eval, and resilient multi-day runs). Use it whenever it is unclear which fit- skill applies.
 ---
 
 # /fit: the fitskills dispatcher
@@ -22,6 +22,7 @@ User descriptions are often incomplete. Confirm the following, ask only about wh
 | Two implementations disagree: across GPUs, across engines, between training and inference, or the goal is bit-exact parity | `fit-bitexact` |
 | MoE routing picks different experts on the two sides, or top-k selection is unstable | `fit-bitexact` (start from "discrete selection" and "tie-break") |
 | Things got slower after fixing a numerical issue, and the goal is to recover speed without changing results | `fit-bitexact`, section S6 |
+| PyTorch GPU training is slow, memory-bound, OOMs on variable shapes, hits `torch.compile` recompiles / `CantSplit` / `CheckpointError`, suffers BF16→FP32 activation leaks, stalls on DataLoader or online eval, dies with Arrow `jemalloc` SIGSEGV, or needs an A/B gate for FP8 / stack upgrades | `fit-trainopt` |
 | Only an external API is called and intermediate results are not visible | No skill. Recommend three things directly: pin inputs and versions, find the first differing observable output (response, generated token, or test case; internal operator divergence cannot be located), add the issue to regression tests |
 | A direction on the roadmap that has not shipped yet | Tell the user plainly "this skill has not been released yet", then give whatever part can be answered directly |
 
