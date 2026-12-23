@@ -1,6 +1,6 @@
 ---
 name: fit-trainopt
-description: Hands-on playbook for making a PyTorch GPU training run faster, smaller in VRAM, and able to survive multi-day runs without changing what the model learns. Proceeds in dependency order: measure & attribute → verify supervision → data pipeline & host syncs → BF16 precision & Tensor Core geometry → budgeted activation memory → selective dynamic-shape torch.compile → eval amortization, optimizer acceleration & resilient auto-resume. Applies to LLM, speech/audio, vision, multimodal, and diffusion training. Does not cover hyperparameter or optimizer choice. Use when training is slow or stalls periodically, GPU utilization is low, variable-shape batches OOM, torch.compile recompiles, silently falls back to eager, or crashes with CantSplit/CheckpointError, BF16 autocast activations turn FP32, SDPA fails on large flattened batches, online eval eats training time, a long run dies with SIGSEGV or needs auto-resume, or when gating FP8, FlexAttention, or PyTorch/CUDA stack upgrades.
+description: Hands-on playbook for making a PyTorch GPU training run faster, smaller in VRAM, and able to survive multi-day runs without changing what the model learns. Proceeds in dependency order: measure & attribute → verify supervision → data pipeline & host syncs → BF16 precision & Tensor Core geometry → budgeted activation memory → selective dynamic-shape torch.compile → eval amortization, optimizer selection & CUDA-graph capture, and resilient auto-resume. Applies to LLM, speech/audio, vision, multimodal, and diffusion training. Covers optimizer family selection, matrix/scalar routing, WSD scheduling, and CUDA-graph optimizer capture (does not cover dataset-specific hyperparameter search). Use when training is slow or stalls periodically, GPU utilization is low, variable-shape batches OOM, torch.compile recompiles, silently falls back to eager, or crashes with CantSplit/CheckpointError, BF16 autocast activations turn FP32, SDPA fails on large flattened batches, optimizer steps bottleneck training or fail under CUDA graphs, online eval eats training time, a long run dies with SIGSEGV or needs auto-resume, or when gating FP8, FlexAttention, or PyTorch/CUDA stack upgrades.
 ---
 
 # fit-trainopt: measured PyTorch GPU training optimization
@@ -75,10 +75,11 @@ See [references/compile-and-precision.md](references/compile-and-precision.md), 
   4. `CUDA error: invalid configuration argument` in SDPA → batch dim `B*T*F > 65535` (not OOM); chunk eager SDPA `<= 32768` (`safe_sdpa`) or attend directly over small `K`.
 - Gate FP8 (`torchao`), FlexAttention, and driver/CUDA/PyTorch upgrades in an isolated venv with single-factor AB/BA; re-run every compile and memory gate after any stack change.
 
-### S6 Long-run operation and acceptance
-See [references/memory-and-pipeline.md](references/memory-and-pipeline.md), sections 6–7.
+### S6 Long-run operation, optimizer graphs, and acceptance
+See [references/memory-and-pipeline.md](references/memory-and-pipeline.md) (sections 6–7) and [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md).
 - Keep amortized periodic work (`E/N + C/M`) under **2%** of wall-clock: batch eval inference, port CPU neural metrics to batched GPU (verify per-item parity), overlap remaining CPU metrics via a bounded `spawn` pool (never `fork`), and keep top-K (`keep_best`) plus atomic `latest`. Measured: eval `483 s → ~120 s`.
-- Use fused or CUDA-graph optimizers (`native_flatten=True`, `cuda_graph=True` for NorMuon/Muon; `fused=True` for AdamW). On resume, pre-allocate zero `.grad` buffers for previously active parameters so a skipped conditional branch matches uninterrupted `zero_grad(set_to_none=False)` replay; verify `N + resume + N` equals `2N`.
+- Select and accelerate the optimizer cleanly: use `AdamW(fused=True)` for baselines/discriminators, or matrix-orthogonalizing optimizers (`Muon`/`NorMuon`/`Dion` with `native_flatten=True`, protected boundary layers, and `AdamW` scalar group) for matrix-heavy backbones; pair long iterative runs with a **WSD** schedule so warm-starts and horizon extensions stay seamless.
+- When enabling **CUDA-graph optimizer capture** (`cuda_graph=True`), enforce all four invariants: `zero_grad(set_to_none=False)`, delayed capture until all trainable grads populate plus 1 eager warmup step, live host-to-device LR sync, and pre-allocating zero `.grad` buffers on resume (`N + resume + N == 2N`). Raise Dynamo `recompile_limit >= 64` for compiled optimizers (`dion`/`NorMuon`) on multi-shape backbones.
 - Wrap multi-day jobs in an auto-resume supervisor (`PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, backoff, fail-fast on deterministic quick crashes, atomic checkpoints saving model + optimizer + scheduler + RNG + sampler position).
 
 ## Triage: observation → first stage
@@ -90,7 +91,7 @@ See [references/memory-and-pipeline.md](references/memory-and-pipeline.md), sect
 | BF16 uses near-FP32 VRAM or bandwidth-slow | Silent FP32 residual upcast or non-8-mult `1×1 Conv2d` | S3 |
 | Rare tail OOMs or +25–35% checkpointing tax | Binary checkpointing, missing quadratic cap, fragmentation | S4 |
 | Multi-second stalls, `CantSplit`, `CheckpointError`, or SDPA invalid-config | Shape-specializing op, `num_threads` guard, symbolic `K`, SDPA batch > 65535 | S5 |
-| Good step ms, slow daily progress, or overnight death | Serial/CPU eval, unamortized ckpt I/O, missing auto-resume or Arrow `jemalloc` SIGSEGV | S2, S6 |
+| Good step ms, slow daily progress, optimizer launch overhead, or overnight death | Serial/CPU eval, un-fused/un-graphed optimizer step, missing auto-resume, or Arrow `jemalloc` SIGSEGV | S2, S6 |
 
 ## Measurement and acceptance rules
 - **Interleaved AB/BA**: fresh process per arm, alternate AB/BA for ≥5 rounds after warmup, verify identical `work_sha256` and useful units. Mixed paired signs = **inconclusive**, whatever the medians say.
@@ -101,6 +102,7 @@ See [references/memory-and-pipeline.md](references/memory-and-pipeline.md), sect
 ## File index
 - [references/compile-and-precision.md](references/compile-and-precision.md): profiler triage, BF16 boundary hygiene, `1×1 Conv2d → Linear`, selective `torch.compile`, `num_threads` guard, `CantSplit` cures, SDPA 65535 chunking, FP8/stack gating.
 - [references/memory-and-pipeline.md](references/memory-and-pipeline.md): VRAM split, 4-tier checkpointing, quadratic batch caps, zero-stall DataLoader, shared-input dedup, Arrow `jemalloc` SIGSEGV cure, GPU-batched eval, CUDA-graph resume parity, resilient runner, supervision gate.
+- [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md): optimizer family selection, matrix/scalar routing, `FailOnRecompileLimitHit`, CUDA-graph optimizer capture (4 invariants), and WSD scheduling.
 - [references/root-causes.md](references/root-causes.md): Symptom → Root Cause → Fix → Check cheatsheet, hype traps, and minimum evidence checklist.
 - [templates/bench_ab.py](templates/bench_ab.py): fresh-process interleaved AB/BA benchmark with `work_sha256` verification, synchronized breakdown mode, and `StepTimer` library helper.
 - [templates/audit_bf16.py](templates/audit_bf16.py): eager BF16 autocast activation-dtype leak detector (first upcast site + leaf FP32 share) and Tensor Core geometry auditor.

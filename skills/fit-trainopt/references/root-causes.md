@@ -27,6 +27,9 @@ Treat every entry as a hypothesis until the discriminating check reproduces it.
 | Encoder time scales with query count `Q` | Shared input re-encoded per query | Encode `B` unique inputs once, gather/expand to `B*Q` | Encoder calls/step equal unique inputs |
 | Silent `SIGSEGV` after Parquet/Arrow read | `pyarrow` `jemalloc_bg_thd` collides with `fork()` / Inductor | Set `JE_ARROW_MALLOC_CONF=background_thread:false` at import + env | Subprocess check: 0 `jemalloc` threads in `/proc/self/task` |
 | Good step ms, slow daily progress | Unamortized serial/CPU online eval or ckpt I/O | Batch GPU eval, port neural metrics to GPU, `spawn` CPU pool | `(E/N + C/M) / (s + E/N + C/M) < 2%` |
+| `FailOnRecompileLimitHit` inside `dion`/`NorMuon` optimizer | Compiled optimizer sees >8 distinct weight shapes across heterogeneous layers | Raise `dynamo.config.recompile_limit` & `cache_size_limit >= 64` before optimizer init | Optimizer step completes cleanly across all layers |
+| CUDA-graph optimizer crashes during capture | Lazy state alloc, Triton JIT, or `None` grad on conditional branch inside capture | Wait until all trainable `.grad` populate + run 1 extra eager `step()` before capture | Capture succeeds with conditional branches active & skipped |
+| LR schedule stops working under CUDA-graph optimizer | Captured graph ignores mutated Python float `group["lr"]` | Sync LR & step counters into static 0-D device buffers before `_graph.replay()` | Unit test: setting `lr=0` freezes weights during graph replay |
 | First step after CUDA-graph resume diverges/fails | Skipped conditional branch has `.grad=None` vs. zero buffer | Pre-allocate `torch.zeros_like(p)` for previously active params | `N + resume + N` matches uninterrupted `2N` |
 | Loss falls, one task/mode stays dead | 0%-coverage branch or starved data contract | Audit real post-collation batches, hotfix data, warm-start | Coverage cross-tab + controlled early ablation |
 
