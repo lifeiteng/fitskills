@@ -1,23 +1,23 @@
-# Shadow EMA, loss & GAN diagnostics, and surgical warm-start continuation
+# Iterate averaging (EMA), loss & critic diagnostics, and surgical continuation
 
-Wall-clock `steps/sec` is only half of training efficiency; the other half is **useful quality gained per step** and **preserving prior GPU-days when adapting data, architecture, or training stages**. The diagnostics and patterns below target silent convergence ceilings that keep loss curves smooth and GPUs 100% busy while leaving major capability on the table.
+Wall-clock `steps/sec` is only half of training optimization; the other half is **useful capability gained per step** and **preserving prior GPU-days across curriculum, stage, or architecture changes**. The patterns below address universal failure modes across LLM, vision, multimodal, diffusion, audio, and adversarial training where hardware utilization and scalar loss look healthy while model quality stalls.
 
-## 1. Shadow EMA on WSD / constant-LR plateaus
+## 1. Iterate averaging (Shadow EMA) under constant-LR schedules
 
-Under a **WSD (Warmup–Stable–Decay)** schedule or any constant-peak-LR multi-task run, online parameters oscillate across high-curvature stochastic batch directions. Evaluating raw online weights makes the run appear to "plateau" early—even while iterates are still advancing steadily around a higher-quality basin.
+Under **WSD (Warmup–Stable–Decay)** or any constant-peak-LR multi-task run, stochastic batch variance keeps online parameters oscillating on a shell of radius `O(lr * sigma)` around the basin minimum. Evaluating raw online weights measures that noisy shell rather than the basin center—making validation appear to "plateau" early even while iterates continue advancing.
 
-### Multi-tensor Shadow EMA (`<0.2%` step cost, zero activation VRAM)
+### On-device multi-tensor Shadow EMA (`<0.2%` step time, zero activation VRAM)
 
-Maintain a shadow copy of trainable parameters updated on-device via `torch._foreach_lerp_` after every optimizer step, with a step-0 warmup ramp so early uninitialized steps do not drag the average:
+Maintain a shadow copy of trainable parameters updated via `torch._foreach_lerp_` after every optimizer step, with a step-0 warmup ramp `(1 + t) / (10 + t)` so early unadapted weights do not bias the average:
 
 ```python
 class ShadowEMA:
-    """On-device multi-tensor EMA with warmup ramp and swap-free eval context."""
+    """On-device multi-tensor EMA with warmup ramp."""
 
     def __init__(self, model: torch.nn.Module, decay: float = 0.9995):
         self.decay = float(decay)
         self.num_updates = 0
-        self.shadow: dict[str, torch.Tensor] = {
+        self.shadow = {
             k: p.detach().clone()
             for k, p in model.named_parameters()
             if p.requires_grad
@@ -27,132 +27,110 @@ class ShadowEMA:
     def update(self, model: torch.nn.Module) -> float:
         self.num_updates += 1
         d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
-        ema_tensors, live_tensors = [], []
+        ema_params, live_params = [], []
         for k, p in model.named_parameters():
             if k in self.shadow:
-                ema_tensors.append(self.shadow[k])
-                live_tensors.append(p.detach())
-        if ema_tensors:
-            torch._foreach_lerp_(ema_tensors, live_tensors, 1.0 - d)
+                ema_params.append(self.shadow[k])
+                live_params.append(p.detach())
+        if ema_params:
+            torch._foreach_lerp_(ema_params, live_params, 1.0 - d)
         return d
 ```
 
-Choose `decay` from the effective averaging window `N_eff ≈ 1 / (1 - decay)` (`0.999` → ~1k steps, `0.9995` → ~2k steps, `0.9999` → ~10k steps) so `N_eff` spans many full cycles of your task/shape buckets while staying responsive within one evaluation interval.
+Choose `decay` from the effective window `N_eff ≈ 1 / (1 - decay)` (`0.999` → ~1k steps, `0.9995` → ~2k steps, `0.9999` → ~10k steps) so `N_eff` spans many full cycles of your task/shape mixture while staying shorter than one evaluation interval.
 
-Measured on a 150k-step WSD multi-task run (`decay = 0.9995`, 9.84M trainable params): Shadow EMA added **<20 MB** static memory and **<0.2%** step overhead, yet improved every task simultaneously during the constant-LR plateau (**+0.55 to +1.36 dB SI-SDR** across 24 evaluation sets—equivalent to tens of thousands of extra steps or an early LR cooldown without sacrificing online exploration).
+### Three universal EMA rules
 
-### Three mandatory EMA operational rules
-
-1. **Always evaluate EMA (`eval_ema=True`)** during online validation, and periodically compare `EMA` vs. `raw` at milestone checkpoints: a wide `EMA - raw` gap confirms LR-noise oscillation rather than capacity saturation.
-2. **Persist `ema` inside every checkpoint** alongside `model`, `optimizer`, `scheduler`, and `step`.
-3. **Warm-start continuations and Stage-2 fine-tunes from `EMA` (`init_from_ema=True`), never raw weights**:
-   - True `resume` restores `(raw_model, optimizer_state, ema)` together to continue the exact trajectory.
-   - Phase transitions (`init_from` with fresh optimizer state—curriculum shifts, surgical module insertion, or Stage-2 adversarial/RL fine-tuning) discard optimizer momentum. Initializing a new phase from noisy raw `model` weights throws away `+0.5–1.4 dB` of averaged convergence and shocks freshly initialized discriminators or heads. Copy `ckpt["ema"]` into **both** the online model and the fresh EMA tracker at step 0.
+1. **Use `EMA - raw` to separate LR noise from capacity saturation**: evaluate EMA by default, and periodically compare `EMA` vs. `raw` at milestones. A wide `EMA > raw` gap indicates high-curvature batch noise (keep training or decay LR later); `EMA ≈ raw` indicates true basin saturation (change data, loss, or capacity).
+2. **Persist `ema` in every checkpoint** alongside `model`, `optimizer`, `scheduler`, and `step`.
+3. **Distinguish exact `resume` from cross-stage `warm-start`**:
+   - **Exact resume** (continuing the same run with intact optimizer state): restore `(raw_model, optimizer, ema)` together.
+   - **Cross-stage warm-start** (resetting optimizer state for SFT, curriculum shifts, RL/adversarial post-training, or surgical module insertion): initialize the new stage **from `EMA` weights, never raw weights**. Resetting momentum while starting from a noisy raw iterate discards accumulated iterate averaging and destabilizes newly attached heads or critics.
 
 ---
 
-## 2. Loss dynamic-range blindness and conflicting multi-task targets
+## 2. Loss gradient starvation and ill-posed deterministic targets
 
-When aggregate loss falls smoothly yet one frequency band, spatial scale, or sub-task looks broken or artificial, audit the **per-scale gradient Jacobian** and **cross-augmentation target invariants** before blaming model capacity.
+When aggregate scalar loss decreases smoothly yet a specific scale, frequency/spatial band, or rare slice fails to learn or develops structured artifacts, inspect the **stratified gradient Jacobian** and **target well-posedness** before scaling model size.
 
-### Trap A: Dynamic-range gradient starvation (`>1,000×` blind spot)
+### Trap A: Small-scale Jacobian starvation under compressed/unnormalized losses
 
-Compressed pointwise losses such as `MSE(log1p(|S|))` tame large spikes, but for small-amplitude structure `x << 1` (e.g., upper-band harmonics, quiet acoustic detail, or fine high-frequency residuals at `x ~ 1e-3` vs. dominant components at `x ~ 0.3`), `log1p(x) ≈ x`, so:
+Smooth compressing or squared losses (e.g., `MSE(log1p(|y|))` or unnormalized L2 across heterogeneous scales) shrink gradient magnitude by orders of magnitude on small-amplitude slices (`x << 1` vs. `x ~ 1` can yield a `>1,000×` gradient-energy ratio), while unweighted element averages let 90% easy background tokens/pixels drown 10% foreground structure.
 
-```text
-d/dx [ (log1p(x) - log1p(y))^2 ] ≈ 2 * (x - y) / (1 + x)
-```
+**Fix**:
+- Log **loss and gradient norm stratified by target magnitude/slice**, never just global mean loss.
+- Pair pointwise regression with **scale-invariant or relative multi-resolution structural losses**, gated on active foreground support so empty/silent background regions are not pushed to amplify noise.
 
-Across squared magnitude / power compressions (`relu_log1p` MSE on small magnitudes), relative gradient energy in low-energy bands drops by **`>1,000×`**. Aggregate loss improves steadily while low-energy bands stay collapsed (`-6 to -12 dB` energy deficit).
+### Trap B: Deterministic regression on one-to-many (ambiguous) regions
 
-**Fix**: Pair pointwise regression with a **scale-invariant multi-resolution log-energy envelope loss** (e.g., sub-band log-power Huber loss across both fine and coarse bands such as `[1 kHz, 4 kHz]`), **gated on active frames/patches (`active_only=True`)** above a clean reference floor so silent background regions are never pushed to amplify noise.
+Applying deterministic pointwise regression (`L1`/`L2`/vector-angle) to coordinates that are **under-determined given the input** (inpainting/outpainting, super-resolution, context/bandwidth extrapolation, stochastic texture) forces predictions toward the conditional mean `E[y | x]` (blur or collapse to zero). Worse, combining pointwise regression with a coarse norm/energy loss on those same coordinates creates an objective conflict: the model satisfies the coarse energy target while minimizing pointwise penalty by concentrating energy into periodic grid, checkerboard, or comb spikes.
 
-### Trap B: Deterministic pointwise regression fighting under-determined generation
+**Fix**: Partition target coordinates into **observed/deterministic** vs. **unobserved/generative**; mask pointwise regression on ambiguous regions and supervise them only with multi-scale structural statistics, perceptual features, or distributional/adversarial losses.
 
-Applying deterministic `phase` / `complex` / pixel-L1 regression to regions **unobserved in the input** (bandwidth extension above input Nyquist, occluded/inpainted regions, stochastic unvoiced texture) forces conditional-mean collapse (`E[y | x] ≈ 0`). Worse, if a coarse band-energy loss simultaneously demands non-zero energy in that region, the two losses fight: the model satisfies the energy target while minimizing pointwise phase/complex penalty by concentrating energy into sparse vertical plumes or periodic 2-bin/4-bin subpixel comb artifacts.
+### Trap C: Composed-augmentation target contradiction
 
-**Fix**: **Mask deterministic phase/complex losses on unobserved generative regions** (`mask_missing_complex=True`, `mask_missing_phase=True`), supervising unobserved regions exclusively via multi-scale log-energy envelopes and perceptual/adversarial feature matching.
+Online data pipelines routinely chain independent transforms (mixing, cropping, masking, degradation, quantization, resolution shifts). Transforms that preserve target validity individually can violate input–target consistency when composed.
 
-### Trap C: Composed-augmentation ground-truth contradiction
-
-Independent online augmentations that are each valid in isolation frequently contradict one another when composed (measured example: composing target+weighted-background stem mixing with online low-pass bandwidth degradation left the background reference stem full-band while the input mixture was low-passed—creating a **16.9% relative L2 contradiction** in ground truth on composed batches).
-
-**Fix**: Add a deterministic property test asserting **target–mixture operator consistency** (e.g., `sum(target_stems) == clean_equiv_of(mix)` and matching bandwidth/crop support) across **every pairwise and triple combination** of online transforms.
+**Fix**: Add deterministic property tests over **all pairwise and triple transform combinations**, asserting exact algebraic invariants between transformed inputs and transformed targets (conservation, mask alignment, and domain/resolution parity).
 
 ---
 
-## 3. Silent discriminator / auxiliary-head collapse (`spectral_norm` contraction)
+## 3. Silent critic / discriminator collapse under Lipschitz contraction
 
-In Stage-2 GAN or perceptual fine-tuning, a scalar discriminator loss sitting near its theoretical equilibrium (e.g., LSGAN `d_loss ≈ 0.50`, Hinge `d_loss ≈ 1.0`) can mask a **completely dead discriminator**.
+In adversarial, perceptual, or auxiliary-critic stages, a scalar critic loss sitting near its theoretical equilibrium (e.g., LSGAN `L_D ≈ 0.5`, Hinge `L_D ≈ 1.0`, BCE `L_D ≈ ln 2`) does **not** prove healthy training—a dead critic outputting a constant bias achieves the exact same scalar loss.
 
-### Real post-mortem: `99.998%` dead multi-band discriminator
+### Why it happens: contractive norm layers on small-dynamic-range inputs
 
-A 5-layer multi-band STFT discriminator with `spectral_norm` ran cleanly with `d_loss ≈ 0.50` and zero NaNs, yet produced strange high-frequency artifacts. Probing actual logits and feature maps revealed:
-- `d_real = 0.4988`, `d_fake = 0.4987` (`|d_real - d_fake| = 1.0e-4`)
-- `mean |fmap_fake - fmap_real| = 3.0e-6`
+Enforcing strict per-layer `1-Lipschitz` bounds (`spectral_norm`, `||W||_2 <= 1`) across `L` layers contracts small-amplitude input variations `delta` (such as fine spatial/spectral residuals at `1e-4..1e-3`) toward zero (`~1e-7`) before reaching the output head, leaving only final-layer bias (`D(real) ≈ D(fake) ≈ const`).
 
-**Why**: `spectral_norm` enforces `||W||_2 <= 1` on every layer. Feeding uncompressed small-amplitude inputs (`|S| ~ 1e-4` in 8–24 kHz bands) through 5 contractive conv+LeakyReLU layers shrank signal variations to `~1e-7`, leaving only the final conv bias (`~0.50`)!
+### Cure and mandatory critic telemetry
 
-### Cure and mandatory GAN telemetry
-
-1. **Power-law input compression (`|S|^p`, e.g., `p = 0.3`)** before discriminator convolutions: `(1e-4)^0.3 = 0.063` (`>600×` larger signal dynamic range in upper bands while keeping loud bins bounded).
-2. **Prefer `weight_norm` + explicit `grad_clip_d`** over `spectral_norm` on small-signal / multi-band spectral discriminators (`spectral_norm` cannot recover dynamic range once layer norms are unit-capped).
-3. **Log discriminative separation, never `d_loss` alone** (implemented in [templates/probe_continuation.py](../templates/probe_continuation.py)):
-   - `disc/gap = mean(d_real) - mean(d_fake)` (must move materially above `0`, e.g., `> 0.05–0.20` after warmup)
-   - `disc/fmap_l1 = mean |fmap_fake - fmap_real|` (must be `>> 1e-4`)
-
-Measured 500-step paired A/B after switching `spectral_norm + p=1.0` → `weight_norm + p=0.3` + missing-band complex/phase masking: adversarial/feature-matching signal jumped **16.4×**, clean BWE improved **+0.98 dB SI-SDR** (`LSD 0.207 → 0.187`), subpixel comb disparity vanished (`+0.33 → -0.07 dB`), and noisy-input silence hallucination dropped **`-6.69 dB`**.
+1. **Match input dynamic range to the critic**: normalize or power-compress small-amplitude residual inputs (`|x|^p` with `0 < p < 1`, or standardized log/whitened features) into `O(0.1–1.0)` before feeding convolutional/MLP critics.
+2. **Avoid over-contractive stacking on weak signals**: when discriminating fine-scale residuals, prefer unconstrained scale (`weight_norm` or standard init + explicit gradient clipping / R1 penalty) over deep `spectral_norm` stacks.
+3. **Log discriminative separation, never scalar `L_D` alone** (`audit_critic_activity` in [templates/probe_continuation.py](../templates/probe_continuation.py)):
+   - **Logit separation**: `mean |D(real) - D(fake)|` (must stay materially above zero after warmup).
+   - **Feature distance**: `mean ||f_D(real) - f_D(fake)||_1` across intermediate layers.
+   - **Gradient share**: `||grad_G L_adv|| / ||grad_G L_rec||` at the shared generator output layer.
 
 ---
 
-## 4. Train–eval regime alignment: density dilution and mode coupling
+## 4. Joint regime exposure and element-level difficulty dilution
 
-Passing a binary `>0%` coverage check is necessary but not sufficient. Two subtler distribution skews routinely stall multi-capability models:
+Passing marginal per-task coverage (`>0%`) misses two high-order data skews that stall hardest-case benchmarks:
 
-1. **Frame/token difficulty dilution**:
-   - Natural turn-taking or easy background padding left multi-source overlap at `~12%` of training frames while 3/4-source evaluation sets had `64–80%` overlap—spending `88%` of gradient updates on easy single-source frames.
-   - **Cure**: Combine an Epoch-2 curriculum shift (lower turn-taking / higher 3–4 source share) with bounded **frame/token difficulty reweighting**:
-     ```python
-     # Boost hard/overlapping frames without breaking single-source batches that omit the mask
-     if overlap_mask is None:
-         if not allow_missing_mask:
-             raise ValueError("overlap_weight requires overlap_mask")
-         frame_w = 1.0
-     else:
-         frame_w = 1.0 + (boost - 1.0) * overlap_mask.to(loss_map.dtype)
-     ```
-2. **Batch-wide mode coupling**:
-   - Sampling a shared/joint execution flag *once per batch* (e.g., `force_cross` at `p = 0.75`) inadvertently starved `solo (K=1)` conditioned inference on `3/4`-source mixtures to `<2%` of training batches.
-   - **Cure**: Audit the **full 3D joint exposure table `(task × complexity/N_sources × conditioning_mode)`** over 1,000 real post-collation batches before launching.
+1. **Element-level difficulty dilution**: when easy background/single-entity tokens, frames, or patches make up 85–95% of every sample, gradients are dominated by already-solved elements while hard boundary/overlap/interaction elements receive ~10% of updates.
+   - **Cure**: apply bounded **element-level difficulty reweighting** (`w = 1 + (boost - 1) * hard_mask`, e.g., `boost = 2–3`, falling back cleanly to `1.0` on batches where `hard_mask` is absent) alongside a targeted Stage-2 curriculum shift.
+2. **Batch-coupled mode starvation**: sampling a structural execution flag *once per batch* (e.g., joint vs. independent conditioning, packing mode, or auxiliary dropout) rather than per item or stratified across complexity buckets can leave critical cells of the **joint tensor `(task × complexity × conditioning_mode)`** at `<1–2%` exposure.
+   - **Cure**: cross-tabulate the full joint exposure tensor over ~1,000 real post-collation batches before launching.
 
 ---
 
 ## 5. Zero-initialized surgical architecture continuation
 
-When Epoch-1 diagnostics expose a targeted architectural bottleneck (e.g., frame-local cross-stream attention lacking cross-time speaker tracking across multi-second overlaps), **do not discard GPU-days of converged weights**. Hot-plug a zero-initialized residual/FiLM module onto the Epoch-1 **EMA** checkpoint (`init_from_ema=True`) by enforcing four invariants (verified automatically by [templates/probe_continuation.py](../templates/probe_continuation.py)):
+When mid-run diagnostics reveal a targeted structural bottleneck (e.g., missing cross-attention, adapter, router, or long-range mixer), you do **not** need to discard GPU-days of converged weights and restart from scratch. Insert new modules onto a converged **EMA** checkpoint by enforcing four universal invariants (automated in [templates/probe_continuation.py](../templates/probe_continuation.py)):
 
-### Invariant 1: Bit-exact Step-0 Identity
-Initialize the final residual projection or FiLM `(gamma, beta)` head to exact zeros (`y = h * (1.0 + gamma) + beta` with `gamma = 0, beta = 0` gives bit-exact `y == h` in BF16/FP32 at step 0), so the converged Epoch-1 representation experiences zero initial shock.
+### Invariant 1: Exact Step-0 Identity
+Zero-initialize the final residual projection or FiLM `(gamma, beta)` modulation head (`y = h * (1.0 + gamma) + beta` with `gamma = 0, beta = 0` yields bit-exact `y == h` at step 0), guaranteeing zero initial representation shock.
 
-### Invariant 2: No Double-Zero Multiplicative Deadlock (`<= 3`-Step Wake-Up Check)
-Two zero-initialized linear layers multiplying one another in series create a permanent **saddle-point deadlock**:
+### Invariant 2: No Multiplicative Zero-Saddle Deadlock (`<= 3`-Step Wake-Up Law)
+Never place two zero-initialized linear maps in pure multiplicative series without a non-zero bypass:
 
 ```python
-# DEADLOCK: if both W2 == 0 and W_gate == 0 (with zero bias) multiply directly:
-# y = x + W_gate(W2(act(W1(x)))) -> dL/dW_gate = 0 AND dL/dW2 = 0 forever!
+# DEADLOCK: if both W_in == 0 (or W_mid == 0) and W_out == 0 multiply directly:
+# y = h + W_out(W_mid(act(W_in(h)))) -> grad(W_out) == 0 AND grad(W_mid) == 0 forever!
 
-# SAFE: additive/FiLM coupling where the outer zero-init head sees non-zero features u:
-# u = norm(u_base + W_attn(qkv))   # u != 0 at step 0 even when W_attn == 0!
-# gamma, beta = W_gate(u).chunk(2) # step 0: dL/dW_gate != 0 -> step 1: W_gate != 0 -> dL/dW_attn != 0 -> step 2: dL/dW_qkv != 0!
+# SAFE: ensure the outer zero-init projection sees non-zero features `u` at step 0:
+# u = norm(h + W_mid(act(W_in(h))))  # u != 0 at step 0 even while W_mid == 0
+# gamma, beta = W_gate(u).chunk(2)   # step 1 wakes W_gate -> step 2 wakes W_mid -> step 3 wakes W_in
 ```
 
-Never rely on mental algebra: run a **3-step gradient wake-up check** (`check_gradient_wakeup` in [templates/probe_continuation.py](../templates/probe_continuation.py)) asserting `p.grad.abs().max() > 0` for **every** newly inserted parameter within `<= 3` optimizer steps.
+Always run an automated **`<= 3`-step gradient wake-up check** (`check_gradient_wakeup`) asserting `p.grad.abs().max() > 0` for **every** newly added parameter before launching a long continuation.
 
-### Invariant 3: Explicit `state_dict` Key-Diff Audit & Schema Compatibility
-- Never call `load_state_dict(..., strict=False)` blindly—typos silently randomize whole subnetworks. Compute `missing_keys` and `unexpected_keys`: fail hard on **any** `unexpected_keys` or any `missing_keys` outside the explicit new-module prefix whitelist, and log the exact list of zero-initialized keys.
-- Keep optional new architecture flags out of legacy checkpoint validator defaults so existing Epoch-1 checkpoints continue to load cleanly without schema migration errors.
-- Route newly added zero-init output/gate projections to the **`scalar` (`AdamW`)** optimizer group rather than orthogonalized `Muon`/`NorMuon` matrix updates (orthogonalizing near-zero boundary matrices amplifies noise on step 1).
+### Invariant 3: Strict Key-Diff Whitelisting & Boundary Optimizer Routing
+- Never call `load_state_dict(..., strict=False)` blindly—a single naming typo silently randomizes pretrained layers. Compute `missing_keys` and `unexpected_keys` explicitly: fail on **any** `unexpected_keys` or any `missing_keys` outside the approved new-module prefixes.
+- Keep optional new architecture flags out of legacy checkpoint schema defaults so older checkpoints remain loadable without migration errors.
+- Route newly added zero-initialized gate/output projections to the **`AdamW` scalar/boundary group**, excluding them from orthogonalized `Muon`/`NorMuon` matrix updates (orthogonalizing near-zero boundary gradients injects full-norm noisy steps at wakeup).
 
-### Invariant 4: Pin Already-Decayed Auxiliary Schedules & Re-Warm Gently
-- Any loss weight or temperature scheduled against **local `step`** (e.g., an auxiliary intermediate-layer loss that decayed `0.50 → 0.015` over Epoch 1) will jump `33×` back to `0.50` at local `step = 0` of a continuation run unless explicitly pinned to its converged floor (`weight: 0.015, min_ratio: 1.0`).
-- Pair `init_from_ema=True` with a short WSD warmup (`1–2%` of continuation steps) to `~0.5×` of Epoch-1 peak LR so new residual modules ramp smoothly before co-adapting with the backbone.
+### Invariant 4: Continuation Schedule Continuity
+- Any auxiliary loss weight, temperature, or regularizer scheduled against **local `step`** (e.g., an intermediate supervision weight decayed `0.50 → 0.015` during Stage 1) will jump `10–30×` back to its initial value at local `step = 0` of a continuation run unless explicitly pinned to its converged floor.
+- Pair EMA warm-start with a brief LR re-warmup (`1–2%` of continuation steps) to `~0.3–0.5×` of Stage-1 peak LR so newly inserted modules ramp smoothly before co-adapting with the backbone.

@@ -1,6 +1,6 @@
 ---
 name: fit-trainopt
-description: "Hands-on playbook for making PyTorch GPU training faster, smaller in VRAM, higher-quality per step, and resilient across multi-day multi-stage runs. Proceeds in order: measure & AB/BA -> supervision & target invariants -> zero-stall data & host syncs -> BF16 hygiene & Tensor Core geometry -> 4-tier activation memory -> dynamic torch.compile -> GPU eval, optimizer/CUDA-graphs & auto-resume -> Shadow EMA, loss/GAN blind-spot diagnostics & surgical continuation. Use when training is slow, OOMs on dynamic shapes, hits torch.compile recompiles/CantSplit/CheckpointError, leaks FP32 activations, hits SDPA >65535 errors, bottlenecks on optimizer/eval, dies with Arrow jemalloc SIGSEGV, plateaus under constant-LR WSD, shows sub-band/HF collapse or comb artifacts, has a dead GAN discriminator (d_loss~0.5), or needs zero-init mid-run module hot-plugging."
+description: "Hands-on playbook for making PyTorch GPU training faster, smaller in VRAM, higher-quality per step, and resilient across multi-day multi-stage runs. Proceeds in order: measure & AB/BA -> supervision & target invariants -> zero-stall data & host syncs -> BF16 hygiene & Tensor Core geometry -> 4-tier activation memory -> dynamic torch.compile -> GPU eval, optimizer/CUDA-graphs & auto-resume -> iterate averaging (EMA), loss/critic blind-spot diagnostics & surgical continuation. Use when training is slow, OOMs on dynamic shapes, hits torch.compile recompiles/CantSplit/CheckpointError, leaks FP32 activations, hits SDPA >65535 errors, bottlenecks on optimizer/eval, dies with Arrow jemalloc SIGSEGV, plateaus under constant-LR schedules, shows small-scale/tail collapse or mode-cheating artifacts, has a silently dead critic/discriminator, or needs zero-init mid-run module insertion."
 ---
 
 # fit-trainopt: measured PyTorch GPU training & convergence optimization
@@ -10,7 +10,7 @@ description: "Hands-on playbook for making PyTorch GPU training faster, smaller 
 2. **Proceed in dependency order.** Speed on broken or contradictory supervision wastes GPU-days faster. Compile tuning done before precision, memory, and module boundaries settle gets redone because every model edit invalidates graphs.
 3. **Classify every change before adopting it:**
    - **Value-preserving** (data prefetch, shared-input dedup, activation checkpointing, selective compile, expandable allocator, fused/CUDA-graph optimizer): gate on paired AB/BA speed plus loss/gradient parity on a fixed batch.
-   - **Value-changing** (Shadow EMA, loss reweighting/masking, discriminator norm/compression, BF16/FP8 precision, optimizer family, surgical module insertion): gate on paired fixed-step A/B quality across all target regimes; the owner decides.
+   - **Value-changing** (iterate averaging, loss reweighting/masking, critic normalization, BF16/FP8 precision, optimizer family, surgical module insertion): gate on paired fixed-step A/B quality across all target regimes; the owner decides.
    - **Hype** (FP8 on narrow layers, FlexAttention without custom masks, compiling frozen encoders, driver/PyTorch upgrades): gate in an isolated venv with single-factor AB/BA. Default **OFF** until it wins on *your* shapes.
 
 Maintain **two workloads** throughout this playbook:
@@ -27,37 +27,37 @@ Every stage ends with a measurable gate.
 
 ```
 S0 Measure        4-bucket wall-clock breakdown, replay set, paired AB/BA harness, stack manifest
-S1 Supervision    3D (task × difficulty × mode) exposure audit, composed-transform GT invariants, early ablation
+S1 Supervision    Joint (task × complexity × mode) exposure audit, composed-transform invariants, early ablation
 S2 Data & host    Exposed data_wait → ~0, remove host syncs, deduplicate shared inputs, Arrow jemalloc guard
 S3 Precision      Eliminate silent FP32 activation streams, keep sensitive math FP32, fix GEMM geometry
 S4 Memory         Weights vs. activations split, 4-tier budgeted checkpointing, quadratic caps, stress gate
 S5 Compile        Selective dynamic=True compile, cache/thread guards, CantSplit & SDPA 65535 cures, FP8/stack gates
 S6 Long run       Amortize eval & ckpt (<2%), fused/CUDA-graph optimizer + resume parity, WSD + resilient runner
-S7 Convergence    Shadow EMA + init_from_ema, loss/GAN blind-spot cures, zero-init surgical continuation
+S7 Convergence    Shadow EMA + stage warm-starts, loss/critic collapse cures, zero-init surgical continuation
 ```
 
 ### S0 Measure
 - Pin stack identity: git revision/diff, GPU, driver, CUDA, PyTorch, Triton, cuDNN, allocator/compile env vars, and effective batch size.
-- Capture a **replay set** (50–200 real batches including tail shapes, fixed seed) and choose the unit of useful work (non-padding tokens, valid frames, or completed mixtures).
+- Capture a **replay set** (50–200 real batches including tail shapes, fixed seed) and choose the unit of useful work (non-padding tokens, valid frames, or completed samples).
 - Run an uninstrumented wall-clock baseline, then a separate synchronized 4-bucket breakdown using [templates/bench_ab.py](templates/bench_ab.py). Keep synchronized breakdown runs out of throughput claims (fences alter overlap).
 - Estimate the Amdahl ceiling before rewriting any kernel: a region taking fraction `p` sped up by `r×` yields at most `1 / (1 - p + p / r)` end-to-end.
 
 ### S1 Supervision and regime alignment (before any speed work)
 See [references/memory-and-pipeline.md](references/memory-and-pipeline.md) (section 8) and [references/convergence-and-continuation.md](references/convergence-and-continuation.md) (sections 2, 4).
-- Audit the **3D joint exposure table `(task × difficulty/N_sources × conditioning_mode)`** plus frame/token overlap ratios over ~1,000 post-collation batches. Batch-wide mode flags (e.g., `force_joint` at `p=0.75`) can silently starve solo conditioned modes on hard mixtures to `<2%`, and turn-taking can dilute hard overlap frames to `~12%` against `64–80%` eval overlap.
-- Test **composed-augmentation ground-truth invariants** (`sum(targets)` vs. degraded input support) across every pairwise combination of online transforms to prevent silent target contradictions (measured: `16.9%` L2 error when stem mixing met low-pass BWE).
-- Probe an early checkpoint with single-factor conditioning ablations; if a cell is starved, hotfix the data/loss weighting and warm-start rather than discarding prior compute.
+- Cross-tabulate the **joint exposure tensor `(task × complexity × conditioning_mode)`** plus hard-element density over ~1,000 post-collation batches. Batch-coupled mode flags can starve critical inference modes on complex samples to `<1–2%`, and easy background elements (`85–95%`) can dilute gradients on hard boundary/interaction regions.
+- Property-test **composed-augmentation invariants** across all pairwise transform combinations so chained transforms never violate input–target consistency.
+- Probe an early checkpoint with single-factor conditioning ablations; if a regime is starved, fix the data/loss contract and warm-start rather than discarding prior compute.
 
 ### S2 Data and host
 - Target `data_wait_frac < 1%` (measured: `0.10–0.18 ms`, `<0.02%` of step time with `6×6` workers/prefetch and `pin_memory=True`; tune within host CPU/RAM limits).
 - Remove per-step `.item()`, `.cpu()`, tensor printing, and unconditional `torch.cuda.synchronize()`. Accumulate detached scalars on-GPU and read once per log window.
-- **Deduplicate shared inputs**: when `Q` queries share one input, run the shared encoder / frozen frontend once on `B` unique inputs under `eval()` + `torch.no_grad()` (not `inference_mode` when feeding trainable modules) and expand to `B·Q` afterwards (up to `Q×` less encoder work). Encode auxiliary conditioning at its native rate/resolution.
+- **Deduplicate shared inputs**: when `Q` queries share one input, run the shared encoder / frozen frontend once on `B` unique inputs under `eval()` + `torch.no_grad()` (not `inference_mode` when feeding trainable modules) and expand to `B·Q` afterwards (up to `Q×` less encoder work). Encode side conditioning at its native resolution/rate.
 - **Prevent Arrow/`jemalloc` SIGSEGV**: set `JE_ARROW_MALLOC_CONF=background_thread:false` in both the launcher env and package init before `pyarrow` loads; verify zero `jemalloc` threads in `/proc/self/task/*/comm`.
 
 ### S3 Precision and Tensor Core geometry
 See [references/compile-and-precision.md](references/compile-and-precision.md), sections 1–3.
 - Run [templates/audit_bf16.py](templates/audit_bf16.py) in eager mode under BF16 autocast. Fix the **first** unexpected `BF16 → FP32` upcast (often `.mean(..., dtype=torch.float32)` added to a residual without `.to(x.dtype)`); downstream sites usually vanish. Measured: FP32 activation share `27.8% → 16.1%`, zero quality loss.
-- Keep genuinely sensitive ops in FP32 intentionally: LayerNorm/RMSNorm stats, pre-softmax attention scores, STFT/iSTFT/phase/complex losses, loss reductions, and optimizer master weights/accumulators.
+- Keep genuinely sensitive ops in FP32 intentionally: LayerNorm/RMSNorm stats, pre-softmax attention scores, FFT/spectral/phase math, loss reductions, and optimizer master weights/accumulators.
 - Align GEMM dimensions to multiples of 8 (prefer 16/64). Benchmark replacing non-aligned `1×1 Conv2d` with `nn.Linear` on channel-last views.
 
 ### S4 Activation memory and batch caps
@@ -81,28 +81,28 @@ See [references/compile-and-precision.md](references/compile-and-precision.md), 
 ### S6 Long-run operation, optimizer graphs, and resilience
 See [references/memory-and-pipeline.md](references/memory-and-pipeline.md) (sections 6–7) and [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md).
 - Keep amortized periodic work (`E/N + C/M`) under **2%** of wall-clock: batch eval inference, port CPU neural metrics to batched GPU (verify per-item parity), overlap remaining CPU metrics via a bounded `spawn` pool (never `fork`), and keep top-K (`keep_best`) plus atomic `latest`. Measured: eval `483 s → ~120 s`.
-- Select and accelerate the optimizer cleanly: use `AdamW(fused=True)` for baselines/discriminators, or matrix-orthogonalizing optimizers (`Muon`/`NorMuon`/`Dion` with `native_flatten=True`, protected boundary/zero-init layers, and `AdamW` scalar group) for matrix-heavy backbones; pair long runs with a **WSD** schedule so warm-starts and horizon extensions stay seamless.
+- Select and accelerate the optimizer cleanly: use `AdamW(fused=True)` for baselines/critics, or matrix-orthogonalizing optimizers (`Muon`/`NorMuon`/`Dion` with `native_flatten=True`, protected boundary/zero-init layers, and `AdamW` scalar group) for matrix-heavy backbones; pair long runs with a **WSD** schedule so warm-starts and horizon extensions stay seamless.
 - When enabling **CUDA-graph optimizer capture** (`cuda_graph=True`), enforce all four invariants: `zero_grad(set_to_none=False)`, delayed capture until all trainable grads populate plus 1 eager warmup step, live host-to-device LR sync, and pre-allocating zero `.grad` buffers on resume (`N + resume + N == 2N`). Raise Dynamo `recompile_limit >= 64` before constructing compiled optimizers.
-- Wrap multi-day jobs in an auto-resume supervisor (`PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, backoff, fail-fast on quick deterministic crashes, atomic checkpoints saving model + EMA + optimizer + scheduler + RNG + consumed sampler position).
+- Wrap multi-day jobs in an auto-resume supervisor (`PYTHONFAULTHANDLER=1`, `PYTHONUNBUFFERED=1`, detached `setsid` session, backoff, fail-fast on quick deterministic crashes, atomic checkpoints saving model + EMA + optimizer + scheduler + RNG + consumed sampler position).
 
-### S7 Convergence, Shadow EMA, loss/GAN diagnostics, and surgical continuation
+### S7 Iterate averaging, loss/critic diagnostics, and surgical continuation
 See [references/convergence-and-continuation.md](references/convergence-and-continuation.md) and [templates/probe_continuation.py](templates/probe_continuation.py).
-- **Shadow EMA (`<0.2%` step cost, zero activation VRAM)**: maintain a multi-tensor `torch._foreach_lerp_` EMA (`decay ≈ 0.999–0.9999` with warmup ramp), always evaluate EMA (`eval_ema=True`), and **warm-start new stages/continuations from EMA (`init_from_ema=True`), never raw weights** (measured on WSD plateau: **+0.55 to +1.36 dB** across all tasks over raw weights).
-- **Cure loss dynamic-range blindness & generative conflicts**: compressed pointwise losses (`log1p(|S|)^2` MSE) starve small-amplitude high-frequency/fine structure by `>1,000×`; add active-gated multi-scale log-energy envelope losses, and **mask deterministic phase/complex regression on unobserved generative regions** to prevent conditional-mean collapse and subpixel comb artifacts.
-- **Audit Stage-2 discriminator activity (`|d_real - d_fake|` & `|fmap_diff|`)**: `d_loss ≈ 0.50` in LSGAN can hide a `99.998%` dead network when `spectral_norm` contracts small-amplitude (`~1e-4`) inputs across conv layers. Apply power-law input compression (`|S|^0.3`) + `weight_norm` + `grad_clip_d` (measured: `16.4×` feature-matching signal, `+0.98 dB` BWE SI-SDR, `-6.7 dB` silence hallucination).
-- **Hot-plug surgical capacity upgrades without restarting**: add zero-initialized residual/FiLM blocks onto Epoch-1 EMA checkpoints by verifying (1) bit-exact step-0 output identity, (2) **no double-zero multiplicative deadlock** (`<=3`-step gradient wake-up test), (3) strict `state_dict` key-diff audit (never blind `strict=False`), and (4) pinning already-decayed local-step auxiliary loss weights at continuation `step=0`.
+- **Shadow EMA (`<0.2%` step cost, zero activation VRAM)**: maintain an on-device `torch._foreach_lerp_` EMA (`decay ≈ 0.999–0.9999` with warmup ramp), compare `EMA` vs. `raw` to distinguish constant-LR batch noise from capacity saturation, and **initialize cross-stage warm-starts (curriculum shifts, SFT, RL/GAN stages) from `EMA`, never noisy raw iterates**.
+- **Cure small-scale Jacobian starvation & ill-posed targets**: audit loss/gradient norms stratified by target scale; pair compressing pointwise losses with foreground-gated scale-invariant structural losses, and **mask deterministic pointwise regression on unobserved/ambiguous generative coordinates** to prevent conditional-mean blur and mode-cheating grid/comb artifacts.
+- **Audit critic/discriminator separation (`|D(pos) - D(neg)|` & feature L1)**: an equilibrium scalar critic loss can mask a `99.9%+` dead critic when Lipschitz constraints (`spectral_norm`) contract small-amplitude inputs across layers. Normalize/power-compress small residual inputs and avoid over-contractive stacks on weak signals.
+- **Zero-initialized surgical continuation**: insert new modules onto a converged EMA checkpoint without restarting by enforcing (1) bit-exact step-0 output identity, (2) **no multiplicative zero-saddle deadlock** (`<=3`-step gradient wake-up check), (3) explicit `state_dict` key-diff whitelisting (no blind `strict=False`) + `AdamW` routing for zero-init gates, and (4) pinning already-decayed auxiliary schedules at continuation `step=0`.
 
 ## Triage: observation → first stage
 
 | Observation | First suspect | Go to |
 |---|---|---|
-| Fast steps, one capability missing, or hardest multi-source split weak | 0%-coverage mode, `<2%` batch-coupled mode, `~12%` overlap dilution, or GT transform conflict | S1, S7 |
+| Fast steps, one capability missing, or hardest split stalls | Empty/starved joint `(task × complexity × mode)` cell, easy-element dilution, or composed-transform bug | S1, S7 |
 | `data_wait_frac > 1%` or GPU idle gaps | Loader starvation, host syncs (`.item()`), duplicate shared encode | S2 |
 | BF16 uses near-FP32 VRAM or bandwidth-slow | Silent FP32 residual upcast or non-8-mult `1×1 Conv2d` | S3 |
 | Rare tail OOMs or +25–35% checkpointing tax | Binary checkpointing, missing quadratic cap, fragmentation | S4 |
 | Multi-second stalls, `CantSplit`, `CheckpointError`, or SDPA invalid-config | Shape-specializing op, `num_threads` guard, symbolic `K`, SDPA batch > 65535 | S5 |
-| Good step ms, slow daily progress, optimizer launch overhead, or overnight death | Serial/CPU eval, un-fused/un-graphed optimizer step, missing auto-resume, or Arrow `jemalloc` SIGSEGV | S2, S6 |
-| Eval plateaus on constant-LR WSD, HF/fine detail dead or comb-like, GAN `d_loss≈0.5` gives 0 gain, or mid-run upgrade needed | Evaluating raw weights instead of EMA, `>1000×` loss blind spot / unmasked phase conflict, `spectral_norm` disc contraction, or unpinned continuation schedule | S7 |
+| Good step ms, slow daily progress, optimizer launch overhead, or overnight death | Serial/CPU eval, un-fused/un-graphed optimizer step, session kill / missing auto-resume, or Arrow `jemalloc` SIGSEGV | S2, S6 |
+| Eval plateaus under constant LR, fine/small-scale structure collapses or shows grid/comb artifacts, critic loss sits at equilibrium with 0 gain, or mid-run upgrade needed | Evaluating raw iterates instead of EMA, small-signal Jacobian blind spot / deterministic loss on ambiguous targets, Lipschitz critic contraction, or unpinned continuation schedule | S7 |
 
 ## Measurement and acceptance rules
 - **Interleaved AB/BA**: fresh process per arm, alternate AB/BA for ≥5 rounds after warmup, verify identical `work_sha256` and useful units. Mixed paired signs = **inconclusive**, whatever the medians say.
@@ -114,10 +114,10 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 - [references/compile-and-precision.md](references/compile-and-precision.md): profiler triage, BF16 boundary hygiene, `1×1 Conv2d → Linear`, selective `torch.compile`, `num_threads` guard, `CantSplit` cures, SDPA 65535 chunking, FP8/stack gating.
 - [references/memory-and-pipeline.md](references/memory-and-pipeline.md): VRAM split, 4-tier checkpointing, quadratic batch caps, zero-stall DataLoader, shared-input dedup, Arrow `jemalloc` SIGSEGV cure, GPU-batched eval, CUDA-graph resume parity, resilient runner, supervision gate.
 - [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md): optimizer family selection, matrix/scalar routing, `FailOnRecompileLimitHit`, CUDA-graph optimizer capture (4 invariants), and WSD scheduling.
-- [references/convergence-and-continuation.md](references/convergence-and-continuation.md): Shadow EMA & `init_from_ema`, `>1,000×` loss blind spots & generative phase masking, `spectral_norm` discriminator collapse cure, 3D regime alignment, and zero-init surgical continuation.
+- [references/convergence-and-continuation.md](references/convergence-and-continuation.md): Shadow EMA & cross-stage warm-starts, small-scale Jacobian starvation & ambiguous-target masking, silent Lipschitz critic collapse, joint regime alignment, and zero-init surgical continuation.
 - [references/root-causes.md](references/root-causes.md): Symptom → Root Cause → Fix → Check cheatsheet, hype traps, and minimum evidence checklist.
 - [templates/bench_ab.py](templates/bench_ab.py): fresh-process interleaved AB/BA benchmark with `work_sha256` verification, synchronized breakdown mode, and `StepTimer` library helper.
 - [templates/audit_bf16.py](templates/audit_bf16.py): eager BF16 autocast activation-dtype leak detector (first upcast site + leaf FP32 share) and Tensor Core geometry auditor.
 - [templates/probe_compile.py](templates/probe_compile.py): dynamic-shape `torch.compile`/Inductor probe, version-safe Dynamo cache helper, `SyncThreadsDataLoader`, `safe_sdpa`, and Arrow `jemalloc` thread check.
 - [templates/probe_memory.py](templates/probe_memory.py): 4-tier checkpoint policy stress runner across alternating shapes with peak VRAM caps and tier-0 gradient equality check.
-- [templates/probe_continuation.py](templates/probe_continuation.py): `ShadowEMA`, strict surgical warm-start key-diff & step-0 identity check, 3-step double-zero deadlock detector, and discriminator activity auditor.
+- [templates/probe_continuation.py](templates/probe_continuation.py): `ShadowEMA`, strict surgical warm-start key-diff & step-0 identity check, 3-step zero-saddle deadlock detector, and critic separation auditor.

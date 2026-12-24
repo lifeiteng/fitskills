@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Shadow EMA, surgical warm-start identity & wake-up checks, and GAN discriminator activity probe.
+"""Shadow EMA, surgical warm-start identity & wake-up checks, and critic/discriminator activity probe.
 
-Covers four high-leverage checks for multi-stage PyTorch training:
-  1. ShadowEMA: fast multi-tensor `torch._foreach_lerp_` EMA with warmup ramp, exception-safe
-     `eval_context()`, and `warmstart_from_ema()` for phase transitions (`init_from_ema=True`).
+Domain-agnostic verification helpers for multi-stage PyTorch training:
+  1. ShadowEMA: fast multi-tensor `torch._foreach_lerp_` EMA with step-0 warmup ramp,
+     exception-safe `eval_context()`, and `warmstart_from_state()` for cross-stage warm-starts.
   2. audit_surgical_warmstart(): strict state_dict key-diff check (no blind `strict=False`) plus
      bit-exact step-0 output identity verification when hot-plugging zero-init modules.
-  3. check_gradient_wakeup(): catches double-zero-init multiplicative deadlocks by verifying that
+  3. check_gradient_wakeup(): catches multiplicative zero-saddle deadlocks by verifying that
      every newly added parameter receives a finite non-zero gradient within `<= max_steps` updates.
-  4. audit_discriminator_activity(): catches silent discriminator collapse (e.g., `spectral_norm`
-     contracting small-magnitude high-frequency inputs to a constant bias `d_real ≈ d_fake ≈ 0.5`).
+  4. audit_critic_activity(): catches silent critic/discriminator collapse (e.g., `spectral_norm`
+     contracting small-amplitude inputs to a constant bias `D(real) ≈ D(fake) ≈ const`).
 
 Standalone self-test:
     python3 probe_continuation.py --self-test
@@ -173,7 +173,7 @@ def check_gradient_wakeup(
 ) -> dict[str, int]:
     """Run up to `max_steps` updates and verify every target parameter gets a finite non-zero grad.
 
-    Catches double-zero-init multiplicative deadlocks (`y = x + W_outer(W_inner(h))` with both
+    Catches multiplicative zero-saddle deadlocks (`y = x + W_outer(W_inner(h))` with both
     `W_outer == 0` and `W_inner == 0`), which silently keep gradients identically zero forever.
     """
     tracked = {
@@ -215,47 +215,45 @@ def check_gradient_wakeup(
 
 
 @torch.no_grad()
-def audit_discriminator_activity(
-    disc: nn.Module,
-    real: torch.Tensor,
-    fake: torch.Tensor,
-    min_signal_span: float = 1e-3,
-    min_fmap_l1: float = 1e-4,
+def audit_critic_activity(
+    critic: nn.Module,
+    pos_inputs: torch.Tensor,
+    neg_inputs: torch.Tensor,
+    min_logit_gap: float = 1e-3,
+    min_feature_l1: float = 1e-4,
 ) -> dict[str, Any]:
-    """Detect silent discriminator collapse (e.g., spectral_norm contraction on small-amplitude inputs).
+    """Detect silent critic/discriminator collapse (e.g., Lipschitz contraction on small signals).
 
-    `disc(x)` may return a logit Tensor, `(logits, fmaps)`, or a list of per-sub-discriminator
-    `(logits, fmaps)` tuples. Checks whether real vs. fake produces non-trivial feature and logit
-    separation rather than collapsing to final-layer bias (`d_real ≈ d_fake ≈ const`).
+    `critic(x)` may return a logit Tensor, `(logits, features)`, or a sequence of `(logits, features)`
+    tuples across sub-critics. Verifies non-trivial logit and feature separation between `pos_inputs`
+    and `neg_inputs` rather than collapse to final-layer bias (`D(pos) ≈ D(neg) ≈ const`).
     """
     def _unpack(out: Any) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
         if isinstance(out, torch.Tensor):
             return [out], []
         if isinstance(out, tuple) and len(out) == 2 and isinstance(out[0], torch.Tensor):
-            fmaps = list(out[1]) if isinstance(out[1], Iterable) else [out[1]]
-            return [out[0]], fmaps
-        logits_all, fmaps_all = [], []
+            feats = list(out[1]) if isinstance(out[1], Iterable) else [out[1]]
+            return [out[0]], feats
+        logits_all, feats_all = [], []
         for item in out:
             l_sub, f_sub = _unpack(item)
             logits_all.extend(l_sub)
-            fmaps_all.extend(f_sub)
-        return logits_all, fmaps_all
+            feats_all.extend(f_sub)
+        return logits_all, feats_all
 
-    out_r = disc(real)
-    out_f = disc(fake)
-    log_r, fm_r = _unpack(out_r)
-    log_f, fm_f = _unpack(out_f)
+    log_p, fm_p = _unpack(critic(pos_inputs))
+    log_n, fm_n = _unpack(critic(neg_inputs))
 
-    logit_diffs = [float((r.float() - f.float()).abs().mean().item()) for r, f in zip(log_r, log_f)]
+    logit_diffs = [float((p.float() - n.float()).abs().mean().item()) for p, n in zip(log_p, log_n)]
     mean_gap = sum(logit_diffs) / max(1, len(logit_diffs))
-    fmap_diffs = [float((r.float() - f.float()).abs().mean().item()) for r, f in zip(fm_r, fm_f)]
-    mean_fmap_l1 = sum(fmap_diffs) / max(1, len(fmap_diffs)) if fmap_diffs else None
+    feat_diffs = [float((p.float() - n.float()).abs().mean().item()) for p, n in zip(fm_p, fm_n)]
+    mean_feat_l1 = sum(feat_diffs) / max(1, len(feat_diffs)) if feat_diffs else None
 
-    alive = mean_gap >= min_signal_span and (mean_fmap_l1 is None or mean_fmap_l1 >= min_fmap_l1)
+    alive = mean_gap >= min_logit_gap and (mean_feat_l1 is None or mean_feat_l1 >= min_feature_l1)
     return {
         "alive": alive,
         "mean_abs_logit_diff": round(mean_gap, 8),
-        "mean_fmap_l1": None if mean_fmap_l1 is None else round(mean_fmap_l1, 8),
+        "mean_feature_l1": None if mean_feat_l1 is None else round(mean_feat_l1, 8),
     }
 
 
@@ -292,7 +290,6 @@ class _SafeSurgicalBackbone(_BaseBackbone):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = super().forward(x)
-        # Safe additive path into `u`: `u` is non-zero at step 0 even while `out_proj == 0`.
         delta = self.adapter["out_proj"](torch.nn.functional.silu(self.adapter["in_proj"](h)))
         u = self.adapter["norm"](h + delta)
         gamma, beta = self.adapter["gate"](u).chunk(2, dim=-1)
@@ -318,10 +315,10 @@ class _DeadlockedBackbone(_BaseBackbone):
         return h + self.bad["outer"](self.bad["inner"](h))
 
 
-class _TinyBandDisc(nn.Module):
-    def __init__(self, use_weight_norm: bool, mag_power: float):
+class _TinyResidualCritic(nn.Module):
+    def __init__(self, use_weight_norm: bool, input_power: float):
         super().__init__()
-        self.mag_power = mag_power
+        self.input_power = input_power
         wrap = weight_norm if use_weight_norm else spectral_norm
         layers = []
         c_in = 1
@@ -338,13 +335,13 @@ class _TinyBandDisc(nn.Module):
         self.head = wrap(nn.Conv2d(16, 1, kernel_size=1))
         nn.init.constant_(self.head.bias, 0.5)
 
-    def forward(self, mag: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        x = mag.clamp_min(1e-8).pow(self.mag_power) if self.mag_power != 1.0 else mag
-        fmaps = []
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        z = x.clamp_min(1e-8).pow(self.input_power) if self.input_power != 1.0 else x
+        feats = []
         for conv in self.convs:
-            x = torch.nn.functional.leaky_relu(conv(x), 0.2)
-            fmaps.append(x)
-        return self.head(x), fmaps
+            z = torch.nn.functional.leaky_relu(conv(z), 0.2)
+            feats.append(z)
+        return self.head(z), feats
 
 
 def run_self_test() -> dict[str, Any]:
@@ -378,7 +375,7 @@ def run_self_test() -> dict[str, Any]:
     )
     assert max(woke.values()) <= 3
 
-    # 3. Verify double-zero deadlock is caught
+    # 3. Verify multiplicative zero-saddle deadlock is caught
     dead_model = _DeadlockedBackbone(32)
     caught_deadlock = False
     try:
@@ -390,25 +387,25 @@ def run_self_test() -> dict[str, Any]:
         )
     except RuntimeError as exc:
         caught_deadlock = "Gradient deadlock" in str(exc)
-    assert caught_deadlock, "Expected double-zero deadlock to raise RuntimeError"
+    assert caught_deadlock, "Expected multiplicative zero-saddle deadlock to raise RuntimeError"
 
-    # 4. Verify silent discriminator collapse detection on upper-band small magnitudes (~1e-4)
-    real_hf = torch.rand(2, 1, 16, 16) * 2e-4
-    fake_hf = torch.zeros_like(real_hf)
-    dead_disc = _TinyBandDisc(use_weight_norm=False, mag_power=1.0)
-    live_disc = _TinyBandDisc(use_weight_norm=True, mag_power=0.3)
-    dead_rep = audit_discriminator_activity(dead_disc, real_hf, fake_hf)
-    live_rep = audit_discriminator_activity(live_disc, real_hf, fake_hf)
-    assert not dead_rep["alive"], f"Expected contracted spectral_norm disc to be flagged: {dead_rep}"
-    assert live_rep["alive"], f"Expected compressed weight_norm disc to be active: {live_rep}"
+    # 4. Verify silent critic collapse detection on small-amplitude residual signals (~1e-4)
+    pos_small = torch.rand(2, 1, 16, 16) * 2e-4
+    neg_small = torch.zeros_like(pos_small)
+    dead_critic = _TinyResidualCritic(use_weight_norm=False, input_power=1.0)
+    live_critic = _TinyResidualCritic(use_weight_norm=True, input_power=0.3)
+    dead_rep = audit_critic_activity(dead_critic, pos_small, neg_small)
+    live_rep = audit_critic_activity(live_critic, pos_small, neg_small)
+    assert not dead_rep["alive"], f"Expected contracted spectral_norm critic to be flagged: {dead_rep}"
+    assert live_rep["alive"], f"Expected input-compressed weight_norm critic to be active: {live_rep}"
 
     return {
         "ok": True,
         "surgical_step0_diff": audit["step0_max_abs_diff"],
         "wakeup_steps": woke,
-        "caught_double_zero_deadlock": caught_deadlock,
-        "dead_disc": dead_rep,
-        "live_disc": live_rep,
+        "caught_zero_saddle_deadlock": caught_deadlock,
+        "dead_critic": dead_rep,
+        "live_critic": live_rep,
     }
 
 
