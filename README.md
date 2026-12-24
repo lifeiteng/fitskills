@@ -55,9 +55,9 @@ npx -y skills add lifeiteng/fitskills -g --all
 
 | 命令 | 用途 |
 |---|---|
-| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 面向 PyTorch GPU 训练的系统性提速、显存预算与多天长训稳定性手册。按依赖顺序推进：4 桶耗时拆解与交替 AB/BA → 监督覆盖核验 → 零等待数据管线与宿主同步 → BF16 激活卫生与 Tensor Core 几何 → 四档动态激活 Checkpointing 与二次显存上限 → 选择性动态 `torch.compile`（解决 `num_threads` 守护、`CantSplit`、SDPA 65535 越界）→ 优化器选型与 CUDA Graph 捕获（矩阵/标量分组、延迟捕获四不变量、WSD 调度）→ 在线评测 GPU 化与防空转自愈。附 AB/BA 基准、BF16 泄露审计、动态编译探针、四档显存压测四个可独立运行的模板 |
+| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 面向 PyTorch GPU 训练的系统性提速、显存预算、多天长训自愈与收敛质量优化手册。按依赖顺序推进：4 桶耗时拆解与交替 AB/BA → 3D 监督覆盖与增强真值不变量核验 → 零等待数据管线与宿主同步 → BF16 激活卫生与 Tensor Core 几何 → 四档动态激活 Checkpointing 与二次显存上限 → 选择性动态 `torch.compile`（解决 `num_threads` 守护、`CantSplit`、SDPA 65535 越界）→ 优化器选型与 CUDA Graph 捕获（矩阵/标量分组、延迟捕获四不变量、WSD 调度）、在线评测 GPU 化与防空转自愈 → Shadow EMA 与 `init_from_ema` 热启动、压缩损失 `>1000×` 梯度盲区与生成相位掩蔽、`spectral_norm` 判别器假死（`d_loss≈0.5`）激活、以及不重训的零初始化结构热插续训。附 AB/BA 基准、BF16 泄露审计、动态编译探针、四档显存压测、热插续训与判别器活性探针五个可独立运行的模板 |
 
-`fit-trainopt` 实战：482M 总参数 / 9.84M 可训参数的多任务变长变采样率模型在单卡 RTX PRO 6000（96 GB）上，FP32 激活占比从 27.8% 降至 16.1%，数据等待压至 0.12–0.16 ms（<0.02%），在线评测由 483 s 提速至 ~120 s，动态四档 Checkpointing 实现零 OOM 且在同速更低峰值显存下把模型扩容 1.67×。
+`fit-trainopt` 实战：482M 总参数 / 9.84M 可训参数的多任务变长变采样率模型在单卡 RTX PRO 6000（96 GB）上，FP32 激活占比从 27.8% 降至 16.1%，数据等待压至 0.10–0.18 ms（<0.02%），在线评测由 483 s 提速至 ~120 s，动态四档 Checkpointing 实现零 OOM 且在同速更低峰值显存下把模型扩容 1.67×；WSD 平台期引入 `<0.2%` 开销的 Shadow EMA 全任务同步净增 +0.55～+1.36 dB SI-SDR，修复 `spectral_norm` 高频判别器收缩假死后对抗特征信号放大 16.4×、静音伪影降低 6.7 dB，并通过零初始化跨流层热插无缝衔接第 2 轮强化训练。
 
 ## 路线图
 
@@ -86,9 +86,9 @@ skills/
 │   ├── references/         # 目标侧修法、参考侧建模、根因速查
 │   └── templates/          # compare.py、dump_hooks.py、probe_gemm.py
 └── fit-trainopt/
-    ├── SKILL.md            # S0–S6 推进路线、分诊表、验收契约
-    ├── references/         # 精度与动态编译、显存与管线/自愈、优化器与 CUDA Graph、根因与陷阱速查
-    └── templates/          # bench_ab.py、audit_bf16.py、probe_compile.py、probe_memory.py
+    ├── SKILL.md            # S0–S7 推进路线、分诊表、验收契约
+    ├── references/         # 精度与动态编译、显存与管线/自愈、优化器与 CUDA Graph、EMA/损失/GAN与热插续训、根因速查
+    └── templates/          # bench_ab.py、audit_bf16.py、probe_compile.py、probe_memory.py、probe_continuation.py
 ```
 
 ## 许可证

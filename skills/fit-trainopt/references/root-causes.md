@@ -31,7 +31,13 @@ Treat every entry as a hypothesis until the discriminating check reproduces it.
 | CUDA-graph optimizer crashes during capture | Lazy state alloc, Triton JIT, or `None` grad on conditional branch inside capture | Wait until all trainable `.grad` populate + run 1 extra eager `step()` before capture | Capture succeeds with conditional branches active & skipped |
 | LR schedule stops working under CUDA-graph optimizer | Captured graph ignores mutated Python float `group["lr"]` | Sync LR & step counters into static 0-D device buffers before `_graph.replay()` | Unit test: setting `lr=0` freezes weights during graph replay |
 | First step after CUDA-graph resume diverges/fails | Skipped conditional branch has `.grad=None` vs. zero buffer | Pre-allocate `torch.zeros_like(p)` for previously active params | `N + resume + N` matches uninterrupted `2N` |
-| Loss falls, one task/mode stays dead | 0%-coverage branch or starved data contract | Audit real post-collation batches, hotfix data, warm-start | Coverage cross-tab + controlled early ablation |
+| Loss falls, one task/mode stays dead or hardest split stalls | 0%-coverage branch, `<2%` batch-coupled mode, `~12%` overlap dilution, or GT transform conflict | Audit 3D `(task × N × mode)` exposure & composed GT invariants; reweight hard frames (`boost=2.5`) | Coverage cross-tab + composed-transform invariant test |
+| Validation plateaus early during constant-LR WSD | Evaluating noisy raw iterates; or `init_from` loaded raw weights instead of EMA | Maintain `ShadowEMA` (`torch._foreach_lerp_`), `eval_ema=True`, and `init_from_ema=True` | `EMA - raw` gap check (+0.5..+1.4 dB on WSD plateau) |
+| Low-energy / high-frequency band stays dead (`-6..-12 dB`) | Pointwise `log1p(x)^2` MSE has `>1,000×` gradient blind spot for `x << 1` | Add active-gated multi-scale sub-band log-energy envelope loss | Sub-band energy error & LSD drop on paired A/B |
+| Unobserved generative region has waxy plumes or 2/4-bin comb artifacts | Deterministic `phase`/`complex` loss fights coarse band-energy loss on missing input regions | Mask pointwise `complex`/`phase` on missing regions; use multi-scale energy + GAN feat match | Subpixel odd/even bin disparity drops to ~0 dB |
+| Stage-2 GAN `d_loss ≈ 0.50` but perceptual quality doesn't improve | `spectral_norm` (`||W||_2 <= 1`) contracts small (`~1e-4`) inputs to `~1e-7`, leaving constant bias `0.5` | Power-compress discriminator input (`|S|^0.3`) + `weight_norm` + `grad_clip_d` | `probe_continuation.py`: `|d_real - d_fake|` & `|fmap_diff|` >> `1e-3` |
+| Newly hot-plugged zero-init module never learns (`grad == 0`) | Two zero-init linear layers multiplied in series (double-zero saddle deadlock) | Use additive/FiLM path into outer zero-init gate; run 3-step wakeup test | `check_gradient_wakeup` passes for all new params in `<=3` steps |
+| Loss spikes or representation degrades at `init_from` continuation `step 0` | Local-step schedule (e.g. decayed `aux_mag` `0.50→0.015`) reset to `0.50` at local `step=0` | Pin already-decayed auxiliary weights to converged floor; warm-start from `EMA` | Continuation step-0 sub-losses match Epoch-1 end |
 
 ## 2. Hype traps
 - **"Compile the whole model."** Selective hot-block compilation wins; full-model compile buys shape-specialization storms and crashes.
@@ -41,7 +47,9 @@ Treat every entry as a hypothesis until the discriminating check reproduces it.
 - **"Turn on gradient checkpointing."** It is a per-batch activation budget decision, not a global boolean.
 - **"100% GPU utilization means compute-bound."** Utilization only means *some* kernel is active; bandwidth-bound FP32 leaks also show 100%.
 - **"More DataLoader workers."** Past the CPU knee, extra workers steal cores from the main thread and Inductor workers. Watch `data_wait_frac`, not worker count.
-- **"The loss curve looks fine."** Aggregate loss hides 0%-coverage conditioning cells; audit real batches and ablate an early checkpoint.
+- **"The loss curve looks fine."** Aggregate loss hides 0%-coverage conditioning cells, `>1,000×` small-signal gradient blind spots, and contradictory composed augmentations; audit 3D exposure, per-band errors, and early checkpoints.
+- **"Validation has plateaued—time to stop or shrink the model."** Under constant peak LR (WSD), raw iterates bounce across batch noise while Shadow EMA is still climbing strongly; always evaluate EMA and warm-start new stages from EMA.
+- **"GAN `d_loss` is 0.50, so G and D are in healthy equilibrium."** `d_real = 0.50, d_fake = 0.50` also produces `d_loss = 0.50` when `spectral_norm` contracts small inputs to zero; always log `|d_real - d_fake|` and `|fmap_fake - fmap_real|`.
 - **"Median improved."** Without consistent paired signs across interleaved AB/BA rounds, the result is inconclusive.
 
 ## 3. Minimum evidence for a performance claim
