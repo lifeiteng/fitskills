@@ -107,6 +107,9 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 ## Measurement and acceptance rules
 - **Interleaved AB/BA**: fresh process per arm, alternate AB/BA for ≥5 rounds after warmup, verify identical `work_sha256` and useful units. Mixed paired signs = **inconclusive**, whatever the medians say.
 - **Single-factor attribution**: flip one switch per comparison; multi-knob or stack upgrades must be reported as a combined delta with every difference listed.
+- **Calibrate sensitive probes for subtle targets**: validate localized/stratified probes on a controlled perturbation ladder (monotonicity + MDE) plus an unrelated-artifact control before comparing candidate arms, paired with hard non-regression veto gates.
+- **Per-method gate & root-cause loop**: test each candidate direction independently against one pinned baseline and report immediately; on any miss or veto failure, run independent multi-perspective root-cause diagnosis to decide *retune vs. terminate* before moving on.
+- **Combine winners & audit synergy**: merge verified positive directions into one unified config and compare against both the baseline and the best single arm; if combined gain is sub-additive or regresses any veto gate, apply the same root-cause loop to resolve cross-term interference.
 - **Charge cold compile**: report compile time and recompile count separately; compute break-even steps `C / d` against expected run length.
 - **Claim only what was proven**: state exact replay scope, paired sign count (e.g., `7/7 rounds`), peak VRAM on stress shapes, and stack version.
 
@@ -114,7 +117,7 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 - [references/compile-and-precision.md](references/compile-and-precision.md): profiler triage, BF16 boundary hygiene, `1×1 Conv2d → Linear`, selective `torch.compile`, `num_threads` guard, `CantSplit` cures, SDPA 65535 chunking, FP8/stack gating.
 - [references/memory-and-pipeline.md](references/memory-and-pipeline.md): VRAM split, 4-tier checkpointing, quadratic batch caps, zero-stall DataLoader, shared-input dedup, Arrow `jemalloc` SIGSEGV cure, GPU-batched eval, CUDA-graph resume parity, resilient runner, supervision gate.
 - [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md): optimizer family selection, matrix/scalar routing, `FailOnRecompileLimitHit`, CUDA-graph optimizer capture (4 invariants), and WSD scheduling.
-- [references/convergence-and-continuation.md](references/convergence-and-continuation.md): Shadow EMA & cross-stage warm-starts, small-scale Jacobian starvation & ambiguous-target masking, silent Lipschitz critic collapse, joint regime alignment, and zero-init surgical continuation.
+- [references/convergence-and-continuation.md](references/convergence-and-continuation.md): Shadow EMA & cross-stage warm-starts, small-scale Jacobian starvation & ambiguous-target masking, silent Lipschitz critic collapse, joint regime alignment, zero-init surgical continuation, and iterative direction validation, root-cause loops, and winner combination.
 - [references/root-causes.md](references/root-causes.md): Symptom → Root Cause → Fix → Check cheatsheet, hype traps, and minimum evidence checklist.
 - [templates/bench_ab.py](templates/bench_ab.py): fresh-process interleaved AB/BA benchmark with `work_sha256` verification, synchronized breakdown mode, and `StepTimer` library helper.
 - [templates/audit_bf16.py](templates/audit_bf16.py): eager BF16 autocast activation-dtype leak detector (first upcast site + leaf FP32 share) and Tensor Core geometry auditor.

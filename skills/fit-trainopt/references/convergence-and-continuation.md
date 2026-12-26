@@ -134,3 +134,30 @@ Always run an automated **`<= 3`-step gradient wake-up check** (`check_gradient_
 ### Invariant 4: Continuation Schedule Continuity
 - Any auxiliary loss weight, temperature, or regularizer scheduled against **local `step`** (e.g., an intermediate supervision weight decayed `0.50 → 0.015` during Stage 1) will jump `10–30×` back to its initial value at local `step = 0` of a continuation run unless explicitly pinned to its converged floor.
 - Pair EMA warm-start with a brief LR re-warmup (`1–2%` of continuation steps) to `~0.3–0.5×` of Stage-1 peak LR so newly inserted modules ramp smoothly before co-adapting with the backbone.
+
+---
+
+## 6. Iterative direction validation, root-cause loops, and winner combination
+
+When optimizing complex multi-objective training runs, blindly stacking unverified ideas wastes compute and hides whether two promising mechanisms amplify or cancel each other. Run every improvement cycle through four disciplined gates:
+
+### 6.1 Isolate each direction against one pinned baseline
+- Freeze a read-only anchor checkpoint and run one clean baseline with fixed horizon, optimizer/LR schedule, seed, and evaluation suite.
+- Validate each independent improvement direction (`A`, `B`, `C`, ...) **separately** against that shared baseline before combining anything. Single-factor arms reveal each direction's true upside and protect already-solved capabilities through explicit hard non-regression veto gates (paired bootstrap CIs across all target slices).
+
+### 6.2 Calibrate high-sensitivity probes before judging subtle effects
+- Coarse global averages (aggregate loss, macro benchmark score, full-clip SNR/PSNR) dilute localized, sparse, or tail failures and can conflate unrelated distortion with the target flaw.
+- Before comparing candidate arms on a subtle failure mode, calibrate a targeted localized or stratified probe using two checks:
+  1. **Controlled synthetic perturbation ladder**: inject the exact target artifact across graded magnitudes (plus localized/intermittent bursts and phase/frequency transforms) and verify monotonic sensitivity and minimum detectable effect (MDE).
+  2. **Unrelated-artifact control**: inject strong non-target noise/distortion and verify the probe rejects it with a clear margin over naive residual-error ratios.
+- Pair cross-model primary metrics (strictly monotonic and noise-immune) with localized hotspot pointers for human inspection on identical examples.
+
+### 6.3 Per-method gate: independent root-cause diagnosis before retuning or terminating
+- Evaluate and report each direction immediately when it finishes—never silently chain past an underwhelming or negative result.
+- When a direction misses expectations or trips a non-regression veto gate, run an **independent root-cause diagnosis** (ideally from multiple heterogeneous reviewers/models inspecting the exact code, diff, logs, gradient norms, and stratified metrics) to distinguish:
+  1. **Configuration or implementation bottleneck** (miscalibrated loss weight, gradient domination, schedule mismatch, or unmasked cross-task interference) → state a falsifiable adjustment hypothesis, change the targeted knob, and re-verify against the same baseline;
+  2. **Genuine capability ceiling or fundamental trade-off** → terminate the direction with documented evidence rather than abandoning on guesswork or burning budget on dead ends.
+
+### 6.4 Combine verified winners and audit synergy with the same loop
+- Merge all independently validated positive directions into one unified configuration and evaluate it against **both** the pinned baseline and the strongest individual arm.
+- Do not assume gains add linearly. If the unified run yields sub-additive gains, stalls, or trips any veto gate, invoke the **same independent root-cause diagnosis loop** to isolate cross-term interference (gradient-scale imbalance, competing objectives, capacity contention, or schedule interaction), rebalance, and re-verify until the combined configuration realizes its full potential.

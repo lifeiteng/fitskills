@@ -38,6 +38,8 @@ Treat every entry as a hypothesis until the discriminating check reproduces it.
 | Critic/discriminator loss sits at equilibrium with zero perceptual gain | Deep `spectral_norm` (`||W||_2 <= 1`) contracts small-amplitude inputs to `~0`, leaving constant bias | Normalize/power-compress residual inputs; use unconstrained scale (`weight_norm`) + grad clip | `probe_continuation.py`: `|D(pos) - D(neg)|` & feature L1 >> `1e-3` |
 | Hot-plugged zero-init module never learns (`grad == 0`) | Two zero-init linear maps multiplied in series (multiplicative zero-saddle deadlock) | Ensure outer zero-init gate sees non-zero input; verify with `<=3`-step wakeup test | `check_gradient_wakeup` passes for all new params |
 | Loss spikes or features regress at Stage-2 warm-start `step 0` | Local-step auxiliary schedule reset to initial high weight at `step=0` | Pin already-decayed auxiliary weights to converged floor; brief LR re-warmup from EMA | Continuation step-0 sub-losses match Stage-1 end |
+| Subtle failure mode invisible on global metrics | Coarse average dilutes localized/tail failures or conflates unrelated distortion | Calibrate localized/stratified probe on perturbation ladder + unrelated-artifact control | Monotonic ladder + strong unrelated-artifact rejection |
+| Combining individually winning changes fails to beat best single arm | Gradient domination, competing objectives, or schedule interference across terms | Validate each direction vs. pinned baseline first; run independent root-cause diagnosis on combined grads & trade-offs | Unified run beats best single arm on paired CI with zero veto regressions |
 
 ## 2. Hype traps
 - **"Compile the whole model."** Selective hot-block compilation wins; full-model compile buys shape-specialization storms and crashes.
@@ -50,6 +52,7 @@ Treat every entry as a hypothesis until the discriminating check reproduces it.
 - **"The loss curve looks fine."** Aggregate loss hides starved joint conditioning cells, small-signal Jacobian blind spots, and contradictory composed augmentations; audit joint exposure, stratified errors, and early checkpoints.
 - **"Validation has plateaued—time to stop or shrink the model."** Under constant peak LR (WSD), raw iterates oscillate across batch noise while Shadow EMA keeps climbing; compare `EMA` vs. `raw` and warm-start downstream stages from EMA.
 - **"Critic/discriminator loss is near equilibrium, so adversarial training is working."** A constant-output dead critic produces the exact same equilibrium scalar loss when `spectral_norm` contracts small inputs to zero; always log `|D(pos) - D(neg)|` and intermediate feature distance.
+- **"Stack all promising ideas into one run to save GPU hours."** Unverified stacking hides which change helped, which hurt, and whether two good ideas cancel out; isolate against one pinned baseline, diagnose misses before retuning or terminating, and audit synergy explicitly when combining winners.
 - **"Median improved."** Without consistent paired signs across interleaved AB/BA rounds, the result is inconclusive.
 
 ## 3. Minimum evidence for a performance claim
