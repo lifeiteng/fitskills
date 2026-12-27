@@ -71,6 +71,18 @@ class SamplerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Caps(1, 10, 100, multiple=0)
 
+    def test_single_pass_updates(self):
+        def stream():
+            return (iter(batch) for batch in self.base)
+
+        self.assertEqual(work_id(stream()), work_id(self.base))
+        self.assertEqual(audit([iter(self.items)], [stream()]), audit([self.items], [self.base]))
+        for invalid in (iter([]), [iter([])]):
+            with self.assertRaises(ValueError):
+                work_id(invalid)
+        with self.assertRaises(ValueError):
+            audit([self.items], [iter(self.base[:-1])])
+
     def test_invalid(self):
         for batches in ([], [[]], [self.items * 2]):
             with self.assertRaises(ValueError):

@@ -11,7 +11,7 @@ from dataclasses import astuple, dataclass
 import hashlib
 import json
 import random
-from typing import Sequence
+from typing import Iterable, Sequence
 
 
 def _positive(*values):
@@ -55,24 +55,27 @@ class Caps:
                 and n * longest ** 2 <= self.square)
 
 
-Batch = Sequence[Draw]
-Update = Sequence[Batch]
+Batch = Iterable[Draw]
+Update = Iterable[Batch]
 
 
 def _index(batches: Update) -> dict[str, Draw]:
-    if not batches or any(not batch for batch in batches):
-        raise ValueError("empty update or microbatch")
     items = {}
     for batch in batches:
+        before = len(items)
         for item in batch:
             if item.draw in items:
                 raise ValueError(f"duplicate draw ID: {item.draw}")
             items[item.draw] = item
+        if len(items) == before:
+            raise ValueError("empty microbatch")
+    if not items:
+        raise ValueError("empty update")
     return items
 
 
 def regroup(items: Batch, caps: dict[str, Caps], *, seed: int) -> list[list[Draw]]:
-    """Greedy length buckets within one fixed update. Keep every partial tail."""
+    """Ascending greedy baseline. Keeps tails but may not minimize padded slots."""
     groups = defaultdict(list)
     for item in _index([items]).values():
         if item.bucket not in caps or not caps[item.bucket].fits(1, item.length):
@@ -110,6 +113,7 @@ def audit(expected: Sequence[Batch], observed: Sequence[Update],
     draws, units = Counter(), Counter()
     slots = lengths = square = 0
     for step, (target, batches) in enumerate(zip(expected, observed)):
+        batches = [tuple(batch) for batch in batches]
         actual = _index(batches)
         if _index([target]) != actual:
             raise ValueError(f"draw membership or metadata changed at update {step}")
