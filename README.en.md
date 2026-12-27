@@ -65,11 +65,13 @@ Add data or dumped tensors as you get them; no need to retype the command.
 
 For intermittent out-of-memory errors on long sequences, compare peak memory across batch shapes. Check whether activations account for the spike, then test whether checkpointing just the larger batches saves enough memory. Compare throughput on batches that fit both versions, alternating the run order (AB/BA). Check loss and gradients against the baseline, then stress-test long sequences separately and record peak memory.
 
+[Sampler and batching](skills/fit-trainopt/references/sampler-and-batching.md) covers length bucketing and dynamic batches. Keep the samples in each optimizer update fixed, measure valid frames or tokens per second, then check convergence and quality on rare and long examples. [Try the sampler template](skills/fit-trainopt/templates/probe_sampler.py).
+
 **Case study**
 
 A multi-task model with 482M parameters (9.84M trainable) ran on a single RTX PRO 6000 (96 GB). Across several changes, evaluation time fell from 483 s to about 120 s. The FP32 share of floating-point output elements in leaf modules fell from 27.8% to 16.1%.
 
-[Training guide](skills/fit-trainopt/SKILL.md) · [Five Python templates](skills/fit-trainopt/templates/)
+[Training guide](skills/fit-trainopt/SKILL.md) · [Six Python templates](skills/fit-trainopt/templates/)
 
 ## Roadmap
 
@@ -98,8 +100,8 @@ skills/
 │   └── templates/          # compare.py, dump_hooks.py, probe_gemm.py
 └── fit-trainopt/
     ├── SKILL.md            # S0–S7 roadmap, triage table, acceptance rules
-    ├── references/         # compile & precision, memory & pipeline, optimizer & CUDA graphs, EMA/critic & continuation, root-cause cheatsheet
-    └── templates/          # bench_ab.py, audit_bf16.py, probe_compile.py, probe_memory.py, probe_continuation.py
+    ├── references/         # sampler & batching, compile & precision, memory & pipeline, optimizer & CUDA graphs, EMA/critic & continuation, root-cause cheatsheet
+    └── templates/          # bench_ab.py, probe_sampler.py, audit_bf16.py, probe_compile.py, probe_memory.py, probe_continuation.py
 ```
 
 ## License

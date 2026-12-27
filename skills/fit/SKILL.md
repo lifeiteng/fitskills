@@ -1,6 +1,6 @@
 ---
 name: fit
-description: "Use /fit to choose a fitskills workflow for a machine learning problem. Route numerical differences across GPUs, inference engines or training and inference, MoE routing mismatches and bit-exact regression checks to fit-bitexact. Route PyTorch GPU training bottlenecks, OOMs, compile errors, unstable runs and convergence issues to fit-trainopt. Use this entry point when the user is unsure where to start."
+description: "Use /fit to choose a fitskills workflow for a machine learning problem. Route numerical differences across GPUs, inference engines or training and inference, MoE routing mismatches and bit-exact regression checks to fit-bitexact. Route PyTorch GPU training bottlenecks, sampler and batch layout changes, OOMs, compile errors, unstable runs and convergence issues to fit-trainopt. Use this entry point when the user is unsure where to start."
 ---
 
 # /fit: the fitskills dispatcher
@@ -21,6 +21,7 @@ Use the user's goal to choose the relevant questions. Ask only for missing infor
 | Two implementations disagree: across GPUs, across engines, between training and inference, or the goal is bit-exact parity | `fit-bitexact` |
 | MoE routing picks different experts on the two sides, or top-k selection is unstable | `fit-bitexact` (start from "discrete selection" and "tie-break") |
 | Things got slower after fixing a numerical issue, and the goal is to recover speed without changing results | `fit-bitexact`, section S6 |
+| Sampler throughput, length bucketing, dynamic batching, packing, rank imbalance or sampling drift | `fit-trainopt` (S1–S2, S4, sampling and quality checks) |
 | PyTorch GPU training is slow or runs out of memory, including DataLoader stalls, BF16 upcasts, repeated compilation, slow evaluation or optimizer overhead | `fit-trainopt` (S0–S6) |
 | Training crashes or fails to resume, including Arrow `jemalloc` faults and CUDA graph capture issues | `fit-trainopt` (S2, S5–S6) |
 | Validation stalls, gradients vanish, a critic stops learning, or a new module needs to be added at a stage boundary | `fit-trainopt` (S1, S7) |

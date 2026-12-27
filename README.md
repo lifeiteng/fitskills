@@ -65,11 +65,13 @@ npx -y skills add lifeiteng/fitskills -g --all
 
 以长序列偶尔爆显存为例，先按批次形状比较峰值显存。如果发现长序列的显存主要花在保存激活上，就试试只对较大的批次做激活重计算。用两版都能跑的批次交替测试（AB/BA），比较吞吐，核对损失和梯度。最后单独用长序列压测，记录峰值显存。
 
+[采样与组批优化](skills/fit-trainopt/references/sampler-and-batching.md)介绍如何按长度分桶、动态组批。固定每次参数更新用到的样本，比较每秒处理的有效帧数或 token 数，再检查收敛速度和长序列、稀有样本上的效果。[查看组批模板](skills/fit-trainopt/templates/probe_sampler.py)
+
 **实测案例**
 
 单张 RTX PRO 6000（96 GB），多任务模型共 4.82 亿参数，其中 984 万参与训练。经过多项优化，单次评测从 483 秒缩短到约 120 秒。叶子模块输出的浮点元素中，FP32 占比从 27.8% 降到 16.1%。
 
-[训练优化指南](skills/fit-trainopt/SKILL.md) · [5 个 Python 模板](skills/fit-trainopt/templates/)
+[训练优化指南](skills/fit-trainopt/SKILL.md) · [6 个 Python 模板](skills/fit-trainopt/templates/)
 
 ## 路线图
 
@@ -99,8 +101,8 @@ skills/
 │   └── templates/          # compare.py、dump_hooks.py、probe_gemm.py
 └── fit-trainopt/
     ├── SKILL.md            # S0–S7 推进路线、分诊表、验收契约
-    ├── references/         # 精度与动态编译、显存与数据加载、优化器与 CUDA Graph、收敛诊断与续训、根因速查
-    └── templates/          # bench_ab.py、audit_bf16.py、probe_compile.py、probe_memory.py、probe_continuation.py
+    ├── references/         # 采样与组批、精度与动态编译、显存与数据加载、优化器与 CUDA Graph、收敛诊断与续训、根因速查
+    └── templates/          # bench_ab.py、probe_sampler.py、audit_bf16.py、probe_compile.py、probe_memory.py、probe_continuation.py
 ```
 
 ## 许可证

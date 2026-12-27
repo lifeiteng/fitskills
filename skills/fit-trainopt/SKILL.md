@@ -1,6 +1,6 @@
 ---
 name: fit-trainopt
-description: "Diagnose PyTorch GPU training bottlenecks and verify changes on real batches. Use for slow steps or evaluation, DataLoader stalls, dynamic-shape OOMs, BF16 upcasts, torch.compile recompiles, CantSplit, CheckpointError, SDPA errors, optimizer or CUDA graph overhead, Arrow jemalloc crashes, or checkpoint recovery. Also use for stalled convergence, EMA evaluation, weak gradients, inactive critics or discriminators, and adding zero-initialized modules when resuming training."
+description: "Diagnose PyTorch GPU training bottlenecks and verify changes on real batches. Use for slow steps or evaluation, DataLoader stalls, sampler distribution drift, length bucketing, dynamic batching, sequence packing, excessive padding, rank imbalance, dynamic-shape OOMs, BF16 upcasts, torch.compile recompiles, CantSplit, CheckpointError, SDPA errors, optimizer or CUDA graph overhead, Arrow jemalloc crashes, or checkpoint recovery. Also use for stalled convergence, EMA evaluation, weak gradients, inactive critics or discriminators, and adding zero-initialized modules when resuming training."
 ---
 
 # fit-trainopt: PyTorch GPU training performance, stability and convergence
@@ -30,7 +30,7 @@ Every stage ends with a measurable gate.
 ```
 S0 Measure        4-bucket wall-clock breakdown, replay set, paired AB/BA harness, stack manifest
 S1 Supervision    Joint (task × complexity × mode) exposure audit, composed-transform invariants, early ablation
-S2 Data & host    Exposed data_wait → ~0, remove host syncs, deduplicate shared inputs, Arrow jemalloc guard
+S2 Data & host    Sampler and batch layout, loader wait, remove host syncs, deduplicate shared inputs, Arrow jemalloc guard
 S3 Precision      Eliminate silent FP32 activation streams, keep sensitive math FP32, fix GEMM geometry
 S4 Memory         Weights vs. activations split, 4-tier budgeted checkpointing, quadratic caps, stress gate
 S5 Compile        Selective dynamic=True compile, cache/thread guards, CantSplit & SDPA 65535 cures, FP8/stack gates
@@ -51,6 +51,8 @@ See [references/memory-and-pipeline.md](references/memory-and-pipeline.md) (sect
 - Probe an early checkpoint with single-factor conditioning ablations; if a regime is starved, fix the data/loss contract and warm-start rather than discarding prior compute.
 
 ### S2 Data and host
+- For high padding, slow sampling, variable batches or rank imbalance, follow [Sampler and batching optimization](references/sampler-and-batching.md). Freeze each optimizer update’s draws, including repeats and realized augmentations. Regroup compatible examples by post-transform length under S4 caps with [probe_sampler.py](templates/probe_sampler.py). Audit consumed draws, joint exposure and effective loss weights against the reference manifest.
+- Preserve the original whole-update loss denominator across unequal microbatches. Compare FP32 gradients and one update. Treat changes to batch-coupled operations or cross-update sampling as value-changing.
 - Target `data_wait_frac < 1%` (measured: `0.10–0.18 ms`, `<0.02%` of step time with `6×6` workers/prefetch and `pin_memory=True`; tune within host CPU/RAM limits).
 - Remove per-step `.item()`, `.cpu()`, tensor printing, and unconditional `torch.cuda.synchronize()`. Accumulate detached scalars on-GPU and read once per log window.
 - **Deduplicate shared inputs**: when `Q` queries share one input, run the shared encoder / frozen frontend once on `B` unique inputs under `eval()` + `torch.no_grad()` (not `inference_mode` when feeding trainable modules) and expand to `B·Q` afterwards (up to `Q×` less encoder work). Encode side conditioning at its native resolution/rate.
@@ -101,6 +103,7 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 | Fast steps, one capability missing, or hardest split stalls | Empty/starved joint `(task × complexity × mode)` cell, easy-element dilution, or composed-transform bug | S1, S7 |
 | `data_wait_frac > 1%` or GPU idle gaps | Loader starvation, host syncs (`.item()`), duplicate shared encode | S2 |
 | BF16 uses near-FP32 VRAM or bandwidth-slow | Silent FP32 residual upcast or non-8-mult `1×1 Conv2d` | S3 |
+| High padding, sampler skew, rank stragglers or low useful units/s despite little loader wait | Length spread, unbalanced work or batch-dependent sampling | S1, S2, S4 |
 | Rare tail OOMs or +25–35% checkpointing tax | Binary checkpointing, missing quadratic cap, fragmentation | S4 |
 | Multi-second stalls, `CantSplit`, `CheckpointError`, or SDPA invalid-config | Shape-specializing op, `num_threads` guard, symbolic `K`, SDPA batch > 65535 | S5 |
 | Good step ms, slow daily progress, optimizer launch overhead, or overnight death | Serial/CPU eval, un-fused/un-graphed optimizer step, session kill / missing auto-resume, or Arrow `jemalloc` SIGSEGV | S2, S6 |
@@ -108,6 +111,7 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 
 ## Measurement and acceptance rules
 - **Interleaved AB/BA**: fresh process per arm, alternate AB/BA for ≥5 rounds after warmup, verify identical `work_sha256` and useful units. Mixed paired signs = **inconclusive**, whatever the medians say.
+- **Sampler changes**: keep the fixed-batch benchmark strict. For regrouping, use the canonical digest of each consumed optimizer update as its work ID. Require end-to-end useful throughput gains, tail stress and distribution checks, and independent convergence checks across ≥3 paired seeds including time to target and rare slices. Follow the [acceptance criteria](references/sampler-and-batching.md#5-accept-or-reject-the-change). Padding savings alone cannot establish speed or quality.
 - **Single-factor attribution**: flip one switch per comparison; multi-knob or stack upgrades must be reported as a combined delta with every difference listed.
 - **Calibrate sensitive probes for subtle targets**: validate localized/stratified probes on a controlled perturbation ladder (monotonicity + MDE) plus an unrelated-artifact control before comparing candidate arms, paired with hard non-regression veto gates.
 - **Per-method gate & root-cause loop**: test each candidate direction independently against one pinned baseline and report immediately; on any miss or veto failure, run independent multi-perspective root-cause diagnosis to decide *retune vs. terminate* before moving on.
@@ -116,6 +120,8 @@ See [references/convergence-and-continuation.md](references/convergence-and-cont
 - **Claim only what was proven**: state exact replay scope, paired sign count (e.g., `7/7 rounds`), peak VRAM on stress shapes, and stack version.
 
 ## File index
+- [references/sampler-and-batching.md](references/sampler-and-batching.md): dynamic batching, distribution, gradient weighting, distributed balance and quality checks.
+- [templates/probe_sampler.py](templates/probe_sampler.py): single-rank padded batch planner, per-update draw audit and optional PyTorch benchmark adapter.
 - [references/compile-and-precision.md](references/compile-and-precision.md): profiler triage, BF16 boundary hygiene, `1×1 Conv2d → Linear`, selective `torch.compile`, `num_threads` guard, `CantSplit` cures, SDPA 65535 chunking, FP8/stack gating.
 - [references/memory-and-pipeline.md](references/memory-and-pipeline.md): VRAM split, 4-tier checkpointing, quadratic batch caps, zero-stall DataLoader, shared-input dedup, Arrow `jemalloc` SIGSEGV cure, GPU-batched eval, CUDA-graph resume parity, resilient runner, supervision gate.
 - [references/optimizer-and-graphs.md](references/optimizer-and-graphs.md): optimizer family selection, matrix/scalar routing, `FailOnRecompileLimitHit`, CUDA-graph optimizer capture (4 invariants), and WSD scheduling.

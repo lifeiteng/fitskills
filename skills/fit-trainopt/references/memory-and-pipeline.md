@@ -74,6 +74,8 @@ Measured outcome on 96 GB (`M = 650,000`): zero OOM across all dynamic shapes (`
 
 ## 3. Shape-aware batch caps and pre-flight stress gate
 
+For layout changes, apply [the sampler and batching checks](sampler-and-batching.md) before timing. Use the executed padded length after rounding.
+
 Linear token/duration caps alone under-constrain attention-heavy models. Enforce three coupled caps in the batch sampler:
 1. **Linear work cap**: padded total tokens or duration (`n * max_len <= max_dur`).
 2. **Quadratic attention cap**: `n * max_len² <= max_sq` for padded attention (a batch of lengths `[10, 10, 1000]` costs `3 * 1000²` when padded, not `10² + 10² + 1000²`; use `sum(L_i²)` only if the executed kernel truly packs independent sequences).
