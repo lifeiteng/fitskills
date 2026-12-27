@@ -4,9 +4,9 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-16A34A.svg?style=flat-square)](LICENSE)
 
-**人工智能的 Skills 工具箱。** 作者 Feiteng Li（[@FeitengLi](https://x.com/FeitengLi)）。
+**来自机器学习一线的 Agent Skills。**
 
-装进 Claude Code、Codex 等支持 Skills 的 Agent 之后，可以在对话里直接用它们优化提高 LLM：数值精度对不上、找不到原因、改完不知道有没有改坏。
+同一个模型换了推理引擎，输出对不上；训练遇到长序列，显存偶尔不够用。在 Claude Code、Codex 等支持 Skills 的 Agent 里，输入 `/fit`，说说你遇到的问题。
 
 ## 快速开始
 
@@ -31,6 +31,12 @@ npx -y skills add lifeiteng/fitskills -g --all
 /fit 我们把 MoE 模型从 vLLM 迁到自研引擎，greedy 解码第 300 个 token 起输出不一样了，logits 差在 1e-3 量级。先查哪里？
 ```
 
+训练时遇到问题，也可以这样问。
+
+```text
+/fit 用 PyTorch 训练时，短序列跑得好好的，长序列偶尔爆显存。能不能保留短序列的 batch size？
+```
+
 **第 3 步：在同一个对话里继续**
 
 拿到结果后，直接补充数据或导出的张量，不用重新输入命令。
@@ -49,15 +55,21 @@ npx -y skills add lifeiteng/fitskills -g --all
 |---|---|
 | [`/fit-bitexact`](skills/fit-bitexact/SKILL.md) | 让同一个大模型在两套实现之间逐位算出相同结果。两套实现可以是不同 GPU、不同推理引擎，也可以是推理和训练。按依赖顺序推进：核对输入 → 第 0 层逐算子 → decode → 逐层 → 长记录 → 回收速度。附按位比较、导出与回放钩子、GEMM 探针三个模板 |
 
-`fit-bitexact` 实战：DeepSeek V4.1 对齐 NVIDIA GPU 约 Mac Studio（Apple M5 Ultra）上的推理过程，与参考实现对比，4 条完整记录、共 23 亿个数，0 位不同；修复后 prefill 反而快了约 2%。完整过程见[公众号文章](https://mp.weixin.qq.com/s/9Fvh3UuxGfa8xDVZ1rQEag)。
+`fit-bitexact` 实战：DeepSeek V4.1 对齐 NVIDIA GPU 与 Mac Studio（Apple M5 Ultra）上的推理过程，与参考实现对比，4 条完整记录、共 23 亿个数，0 位不同；修复后 prefill 反而快了约 2%。完整过程见[公众号文章](https://mp.weixin.qq.com/s/9Fvh3UuxGfa8xDVZ1rQEag)。
 
 ### 训练优化与稳定性
 
 | 命令 | 用途 |
 |---|---|
-| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 面向 PyTorch GPU 训练的系统性提速、显存预算、长训自愈与收敛效率优化手册。按依赖顺序推进：4 桶耗时拆解与交替 AB/BA → 联合分布曝光与组合增强不变量核验 → 零等待数据管线与宿主同步 → BF16 激活卫生与 Tensor Core 几何 → 四档动态激活 Checkpointing 与二次显存上限 → 选择性动态 `torch.compile`（解决 `num_threads` 守护、`CantSplit`、SDPA 65535 越界）→ 优化器选型与 CUDA Graph 捕获（矩阵/标量分组、延迟捕获四不变量、WSD 调度）、在线评测 GPU 化与防空转自愈 → 恒定学习率平台期 Shadow EMA 与跨阶段热启动、小尺度梯度饥饿与不确定区域损失掩蔽、Lipschitz 收缩导致的判别器/Critic 静默坍缩诊断、以及不重训的零初始化结构热插续训。附 AB/BA 基准、BF16 泄露审计、动态编译探针、四档显存压测、续训与 Critic 活性探针五个可独立运行的模板 |
+| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 排查 PyTorch GPU 训练慢、显存不足、`torch.compile` 反复编译、断点续训失败或验证指标停滞等问题。用对照实验验证每项改动。 |
 
-`fit-trainopt` 实战：482M 总参数 / 9.84M 可训参数的多任务动态形状模型在单卡 RTX PRO 6000（96 GB）上，FP32 激活占比从 27.8% 降至 16.1%，数据等待压至 0.10–0.18 ms（<0.02%），在线评测由 483 s 提速至 ~120 s，动态四档 Checkpointing 实现零 OOM 且在同速更低峰值显存下把模型扩容 1.67×；恒定学习率平台期引入 `<0.2%` 开销的 Shadow EMA 实现全评测集同步显著跃升，修复小幅值输入下 `spectral_norm` 逐层收缩导致的 Critic 假死使有效特征梯度放大 16.4×，并通过零初始化残差模块热插无缝衔接下一阶段强化训练。
+以长序列偶尔爆显存为例，先按批次形状比较峰值显存。如果发现长序列的显存主要花在保存激活上，就试试只对较大的批次做激活重计算。用两版都能跑的批次交替测试（AB/BA），比较吞吐，核对损失和梯度。最后单独用长序列压测，记录峰值显存。
+
+**实测案例**
+
+单张 RTX PRO 6000（96 GB），多任务模型共 4.82 亿参数，其中 984 万参与训练。经过多项优化，单次评测从 483 秒缩短到约 120 秒。叶子模块输出的浮点元素中，FP32 占比从 27.8% 降到 16.1%。
+
+[训练优化指南](skills/fit-trainopt/SKILL.md) · [5 个 Python 模板](skills/fit-trainopt/templates/)
 
 ## 路线图
 
@@ -70,7 +82,7 @@ npx -y skills add lifeiteng/fitskills -g --all
 
 ## 关于作者
 
-X：[@FeitengLi](https://x.com/FeitengLi)
+Feiteng Li · X：[@FeitengLi](https://x.com/FeitengLi)
 
 公众号：Generative AI
 
@@ -87,7 +99,7 @@ skills/
 │   └── templates/          # compare.py、dump_hooks.py、probe_gemm.py
 └── fit-trainopt/
     ├── SKILL.md            # S0–S7 推进路线、分诊表、验收契约
-    ├── references/         # 精度与动态编译、显存与管线/自愈、优化器与 CUDA Graph、EMA/损失/Critic与热插续训、根因速查
+    ├── references/         # 精度与动态编译、显存与数据加载、优化器与 CUDA Graph、收敛诊断与续训、根因速查
     └── templates/          # bench_ab.py、audit_bf16.py、probe_compile.py、probe_memory.py、probe_continuation.py
 ```
 

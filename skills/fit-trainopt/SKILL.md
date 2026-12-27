@@ -1,9 +1,11 @@
 ---
 name: fit-trainopt
-description: "Hands-on playbook for making PyTorch GPU training faster, smaller in VRAM, higher-quality per step, and resilient across multi-day multi-stage runs. Proceeds in order: measure & AB/BA -> supervision & target invariants -> zero-stall data & host syncs -> BF16 hygiene & Tensor Core geometry -> 4-tier activation memory -> dynamic torch.compile -> GPU eval, optimizer/CUDA-graphs & auto-resume -> iterate averaging (EMA), loss/critic blind-spot diagnostics & surgical continuation. Use when training is slow, OOMs on dynamic shapes, hits torch.compile recompiles/CantSplit/CheckpointError, leaks FP32 activations, hits SDPA >65535 errors, bottlenecks on optimizer/eval, dies with Arrow jemalloc SIGSEGV, plateaus under constant-LR schedules, shows small-scale/tail collapse or mode-cheating artifacts, has a silently dead critic/discriminator, or needs zero-init mid-run module insertion."
+description: "Diagnose PyTorch GPU training bottlenecks and verify changes on real batches. Use for slow steps or evaluation, DataLoader stalls, dynamic-shape OOMs, BF16 upcasts, torch.compile recompiles, CantSplit, CheckpointError, SDPA errors, optimizer or CUDA graph overhead, Arrow jemalloc crashes, or checkpoint recovery. Also use for stalled convergence, EMA evaluation, weak gradients, inactive critics or discriminators, and adding zero-initialized modules when resuming training."
 ---
 
-# fit-trainopt: measured PyTorch GPU training & convergence optimization
+# fit-trainopt: PyTorch GPU training performance, stability and convergence
+
+Start with the [symptom table](#triage-observation--first-stage) to identify likely causes. Establish a baseline before testing each change. If a change falls short, investigate why before tuning it further or dropping it. Compare the combined changes with both the baseline and the best individual result.
 
 ## Read these three points first
 1. **Optimize both `steps/sec` and `quality/step` from measurements, never intuition.** Split step wall-clock into four disjoint buckets (`data`, `fwd+bwd`, `update+sync`, `periodic eval+ckpt`) and work on the largest exposed cost first. Never trust a single timing on a shared host: background load shifts latency by >10%; judge speedups with **interleaved AB/BA rounds** and paired sign consistency.

@@ -1,6 +1,6 @@
 ---
 name: fit
-description: "Entry point and dispatcher for fitskills. The user types /fit followed by their situation and question; this skill decides which fit- skill to use and in what order. Covers ML and LLM engineering problems including cross-GPU or cross-engine numerical parity, training/inference mismatch, MoE routing divergence, post-kernel regression checks, and PyTorch GPU training & convergence optimization (slow steps, dynamic-shape OOMs, torch.compile CantSplit/recompile storms, BF16 leaks, optimizer/CUDA-graph overhead, slow eval, Arrow jemalloc SIGSEGV, constant-LR EMA plateaus, small-scale loss blind spots, dead critics/discriminators, and zero-init surgical continuation). Use it whenever it is unclear which fit- skill applies."
+description: "Use /fit to choose a fitskills workflow for a machine learning problem. Route numerical differences across GPUs, inference engines or training and inference, MoE routing mismatches and bit-exact regression checks to fit-bitexact. Route PyTorch GPU training bottlenecks, OOMs, compile errors, unstable runs and convergence issues to fit-trainopt. Use this entry point when the user is unsure where to start."
 ---
 
 # /fit: the fitskills dispatcher
@@ -21,7 +21,10 @@ Use the user's goal to choose the relevant questions. Ask only for missing infor
 | Two implementations disagree: across GPUs, across engines, between training and inference, or the goal is bit-exact parity | `fit-bitexact` |
 | MoE routing picks different experts on the two sides, or top-k selection is unstable | `fit-bitexact` (start from "discrete selection" and "tie-break") |
 | Things got slower after fixing a numerical issue, and the goal is to recover speed without changing results | `fit-bitexact`, section S6 |
-| PyTorch GPU training is slow, memory-bound, OOMs on variable shapes, hits `torch.compile` recompiles / `CantSplit` / `CheckpointError`, suffers BF16→FP32 activation leaks, hits optimizer launch overhead or CUDA-graph capture/resume bugs, stalls on DataLoader or online eval, dies with Arrow `jemalloc` SIGSEGV, plateaus under constant LR (iterate averaging / stage warm-start), shows tail-scale collapse or a silently dead critic/discriminator, needs mid-run zero-init module insertion without restarting, or needs an A/B gate for FP8 / stack upgrades | `fit-trainopt` |
+| PyTorch GPU training is slow or runs out of memory, including DataLoader stalls, BF16 upcasts, repeated compilation, slow evaluation or optimizer overhead | `fit-trainopt` (S0–S6) |
+| Training crashes or fails to resume, including Arrow `jemalloc` faults and CUDA graph capture issues | `fit-trainopt` (S2, S5–S6) |
+| Validation stalls, gradients vanish, a critic stops learning, or a new module needs to be added at a stage boundary | `fit-trainopt` (S1, S7) |
+| The user wants to benchmark FP8 or a stack upgrade on a training workload | `fit-trainopt` (S0, S5) |
 | Only an external API is called and intermediate results are not visible | No skill. Recommend three things directly: pin inputs and versions, find the first differing observable output (response, generated token, or test case; internal operator divergence cannot be located), add the issue to regression tests |
 | A direction on the roadmap that has not shipped yet | Tell the user plainly "this skill has not been released yet", then give whatever part can be answered directly |
 

@@ -4,9 +4,9 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-16A34A.svg?style=flat-square)](LICENSE)
 
-**A Skills toolbox for AI.** By Feiteng Li ([@FeitengLi](https://x.com/FeitengLi)).
+**Field-tested machine learning skills for coding agents.**
 
-Install them into Claude Code, Codex or any agent that supports Skills, then use them right in chat to improve your LLM: numerics that don't match, a cause you can't find, changes you can't tell whether you broke something.
+If switching inference engines changes the output or a long batch exhausts GPU memory, describe the problem with `/fit` in Claude Code, Codex or another agent that supports Skills.
 
 ## Quick start
 
@@ -29,6 +29,12 @@ Type `/fit` followed by your situation. It's fine if details are missing; it wil
 
 ```text
 /fit We moved a MoE model from vLLM to our own engine. Greedy decoding diverges from token 300, logits differ around 1e-3. Where do we start?
+```
+
+For a training issue, try this instead.
+
+```text
+/fit My PyTorch job runs fine on short sequences but sometimes runs out of memory on long ones. Can we keep the current batch size for short sequences?
 ```
 
 **3. Keep going in the same conversation**
@@ -55,9 +61,15 @@ Add data or dumped tensors as you get them; no need to retype the command.
 
 | Command | What it does |
 |---|---|
-| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | Systematic PyTorch GPU training & convergence optimization playbook covering throughput, VRAM budgeting, dynamic-shape `torch.compile`, optimizer selection & CUDA-graph capture, multi-day run resilience, iterate averaging (Shadow EMA), loss/critic blind-spot diagnostics, and zero-init surgical continuation. Proceeds in dependency order: 4-bucket measurement & AB/BA → joint regime & transform-invariant check → zero-stall data pipeline → BF16 hygiene & Tensor Core geometry → 4-tier budgeted checkpointing & quadratic caps → selective dynamic `torch.compile` (`num_threads`, `CantSplit`, SDPA 65535 cures) → optimizer routing & CUDA-graph capture (4 invariants, WSD schedule), batched GPU eval & resilient auto-resume → Shadow EMA & cross-stage warm-starts, small-scale Jacobian starvation & ambiguous-target masking, silent Lipschitz critic collapse diagnostics, and mid-run zero-init module insertion. Ships five standalone templates: `bench_ab.py`, `audit_bf16.py`, `probe_compile.py`, `probe_memory.py`, `probe_continuation.py` |
+| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | Diagnose slow PyTorch GPU training, out-of-memory errors on variable-length batches, frequent recompiles with `torch.compile`, failed checkpoint restores and stalled validation metrics. Test each change against a baseline. |
 
-`fit-trainopt` in practice: on a 482M-total / 9.84M-trainable dynamic-shape multi-task model on one 96 GB RTX PRO 6000, FP32 activation share dropped from 27.8% to 16.1%, loader wait fell to 0.10–0.18 ms (<0.02%), online eval dropped from 483 s to ~120 s, and 4-tier dynamic checkpointing held zero OOM while widening the trainable backbone 1.67× at the same step time and lower peak VRAM; adding `<0.2%`-overhead Shadow EMA lifted every evaluation regime simultaneously across the constant-LR WSD plateau, curing `spectral_norm` Lipschitz contraction on a dead auxiliary critic boosted feature-matching signal 16.4×, and zero-initialized surgical module insertion upgraded Stage-2 capacity without restarting.
+For intermittent out-of-memory errors on long sequences, compare peak memory across batch shapes. Check whether activations account for the spike, then test whether checkpointing just the larger batches saves enough memory. Compare throughput on batches that fit both versions, alternating the run order (AB/BA). Check loss and gradients against the baseline, then stress-test long sequences separately and record peak memory.
+
+**Case study**
+
+A multi-task model with 482M parameters (9.84M trainable) ran on a single RTX PRO 6000 (96 GB). Across several changes, evaluation time fell from 483 s to about 120 s. The FP32 share of floating-point output elements in leaf modules fell from 27.8% to 16.1%.
+
+[Training guide](skills/fit-trainopt/SKILL.md) · [Five Python templates](skills/fit-trainopt/templates/)
 
 ## Roadmap
 
@@ -69,7 +81,7 @@ These skills are being prepared and not released yet:
 
 ## About the author
 
-X: [@FeitengLi](https://x.com/FeitengLi)
+Feiteng Li · X: [@FeitengLi](https://x.com/FeitengLi)
 
 WeChat official account: Generative AI
 
