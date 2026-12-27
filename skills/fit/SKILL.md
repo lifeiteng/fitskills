@@ -9,11 +9,10 @@ You are the entry point to fitskills. First work out what outcome the user ultim
 
 ## Step 1: Pin down the problem
 
-User descriptions are often incomplete. Confirm the following, ask only about what is missing, and ask at most 3 questions at a time:
+Use the user's goal to choose the relevant questions. Ask only for missing information that affects the next step, at most three questions at a time.
 
-- Which two implementations are being aligned or optimized: hardware, inference engine, or framework, and the version of each.
-- Whether intermediate tensors can be dumped, and whether the kernel or operator source is visible.
-- What is observed now: where the results disagree, by how much, and where the divergence first appears.
+- **Training performance, stability or convergence** — What symptom or metric matters most? Which GPU and PyTorch version are in use? Which batch shapes or training steps reproduce it? A single run is enough to start.
+- **Numerical parity** — Which implementations are being compared (hardware, engine or framework, versions)? Where do outputs first diverge and by how much? Can the user dump intermediate tensors or inspect operator source?
 
 ## Step 2: Pick the skill
 
