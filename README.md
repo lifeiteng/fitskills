@@ -31,10 +31,10 @@ npx -y skills add lifeiteng/fitskills -g --all
 /fit 我们把 MoE 模型从 vLLM 迁到自研引擎，greedy 解码第 300 个 token 起输出不一样了，logits 差在 1e-3 量级。先查哪里？
 ```
 
-训练时遇到问题，也可以这样问。
+也可以直接说你想把训练优化到什么程度。
 
 ```text
-/fit 用 PyTorch 训练时，短序列跑得好好的，长序列偶尔爆显存。能不能保留短序列的 batch size？
+/fit 把当前模型训练效率提高 3 倍以上
 ```
 
 **第 3 步：在同一个对话里继续**
@@ -57,15 +57,22 @@ npx -y skills add lifeiteng/fitskills -g --all
 
 `fit-bitexact` 实战：DeepSeek V4.1 对齐 NVIDIA GPU 与 Mac Studio（Apple M5 Ultra）上的推理过程，与参考实现对比，4 条完整记录、共 23 亿个数，0 位不同；修复后 prefill 反而快了约 2%。完整过程见[公众号文章](https://mp.weixin.qq.com/s/9Fvh3UuxGfa8xDVZ1rQEag)。
 
-### 训练优化与稳定性
+### 训练效率、稳定性与收敛
 
 | 命令 | 用途 |
 |---|---|
-| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 排查 PyTorch GPU 训练慢、显存不足、`torch.compile` 反复编译、断点续训失败或验证指标停滞等问题。用对照实验验证每项改动。 |
+| [`/fit-trainopt`](skills/fit-trainopt/SKILL.md) | 优化 PyTorch GPU 训练。在给定的算力和显存预算下，缩短模型达到目标效果所需的时间，让长时间训练和多阶段续训稳定运行。 |
 
-以长序列偶尔爆显存为例，先按批次形状比较峰值显存。如果发现长序列的显存主要花在保存激活上，就试试只对较大的批次做激活重计算。用两版都能跑的批次交替测试（AB/BA），比较吞吐，核对损失和梯度。最后单独用长序列压测，记录峰值显存。
+比如，想把训练从 3 天缩短到 2 天，可以先跑一段真实训练，看看时间花在了哪里，再决定改什么。
 
-[采样与组批优化](skills/fit-trainopt/references/sampler-and-batching.md)介绍如何按长度分桶、动态组批。固定每次参数更新用到的样本，比较每秒处理的有效帧数或 token 数，再检查收敛速度和长序列、稀有样本上的效果。[查看组批模板](skills/fit-trainopt/templates/probe_sampler.py)
+- **每秒能训练多少数据？** 分开测数据加载、前向和反向计算、参数更新、评测和存盘的耗时。再看哪些时间可以通过调整采样和组批、混合精度、算子融合或 `torch.compile` 省下来。
+- **显存够不够用？** 找出显存峰值出现在哪个批次、哪个算子。比如只有长音频会爆显存，就试试按长度动态组批，只对显存开销大的批次做激活重计算，保留短音频的大 batch。
+- **训练能不能稳定跑完？** 检查长尾批次、反复编译和中断恢复。模拟一次中断，核对恢复后的采样顺序、学习率和参数更新能否接上。
+- **需要多少步才能达到目标效果？** 如果训练 loss 持续下降，长音频的识别错误率却不再改善，就检查长音频实际被采到了多少、对 loss 的贡献有多大，再验证调整采样或损失权重是否有效。
+
+每项改动单独做对照实验。最后把有效的改动合起来，用同一套独立评测集比较达到目标错误率的总用时，单独看长音频和稀有样本的结果。
+
+[采样与组批优化示例](skills/fit-trainopt/references/sampler-and-batching.md) · [组批测试脚本](skills/fit-trainopt/templates/probe_sampler.py)
 
 **实测案例**
 
