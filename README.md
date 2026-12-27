@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-16A34A.svg?style=flat-square)](LICENSE)
 
-**来自机器学习一线的 Agent Skills。**
+**机器学习 Agent Skills。**
 
 同一个模型换了推理引擎，输出对不上；训练遇到长序列，显存偶尔不够用。在 Claude Code、Codex 等支持 Skills 的 Agent 里，输入 `/fit`，说说你遇到的问题。
 
