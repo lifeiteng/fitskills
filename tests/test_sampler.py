@@ -46,7 +46,8 @@ class SamplerTest(unittest.TestCase):
         except ImportError:
             self.skipTest("PyTorch is optional for the planner")
         a, b = [DemoRunner(arm, torch.device("cpu"), 7) for arm in "AB"]
-        b.model.load_state_dict(a.model.state_dict())
+        for x, y in zip(a.model.parameters(), b.model.parameters()):
+            torch.testing.assert_close(x, y, rtol=0, atol=0)
         for i in range(5):
             self.assertEqual(a.data(i), b.data(i))
             a.compute()
@@ -57,6 +58,23 @@ class SamplerTest(unittest.TestCase):
             b.update()
         for x, y in zip(a.model.parameters(), b.model.parameters()):
             torch.testing.assert_close(x, y)
+
+    def test_demo_valid_zeros_and_arm(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("PyTorch is optional for the planner")
+        with self.subTest("invalid arm"), self.assertRaises(ValueError):
+            DemoRunner("typo", torch.device("cpu"), 7)
+        runner = DemoRunner("A", torch.device("cpu"), 7)
+        runner.data(0)
+        # Every real target is zero, including those next to padding.
+        for x in runner.batches:
+            x.zero_()
+        with torch.no_grad():
+            runner.model.bias.fill_(1)
+        runner.compute()
+        torch.testing.assert_close(runner.model.bias.grad, torch.tensor([2.0]))
 
     def test_aligned_length_and_observed_limits(self):
         items = self.items[:2]

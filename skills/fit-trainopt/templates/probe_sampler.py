@@ -149,7 +149,11 @@ class DemoRunner:
 
         self.torch, self.device = torch, device
         self.arm, self.seed = arm, seed
-        self.model = torch.nn.Linear(1, 1).to(device)
+        if arm not in ("A", "B"):
+            raise ValueError("arm must be A or B")
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            self.model = torch.nn.Linear(1, 1, device="cpu").to(device)
         self.optimizer = torch.optim.SGD(self.model.parameters(), lr=0.01)
 
     def data(self, i):
@@ -157,20 +161,23 @@ class DemoRunner:
                  for j, n in enumerate([2, 5, 30, 3, 25, 28])]
         plan = ([items[:3], items[3:]] if self.arm == "A" else
                 regroup(items, {"mono": Caps(3, 90, 2700)}, seed=self.seed + i))
-        self.batches = []
+        self.batches, self.masks = [], []
         for batch in plan:
             # Only one microbatch is moved to the accelerator at a time.
             x = self.torch.nn.utils.rnn.pad_sequence(
                 [self.torch.arange(1, d.length + 1, dtype=self.torch.float32) / 30
                  for d in batch], batch_first=True)
             self.batches.append(x.unsqueeze(-1))
+            lengths = self.torch.tensor([d.length for d in batch])
+            valid = self.torch.arange(x.size(1)) < lengths[:, None]
+            self.masks.append(valid.unsqueeze(-1))
         identity, self.units = work_id(plan)
         return identity, self.units
 
     def compute(self):
-        for inputs in self.batches:
+        for inputs, mask in zip(self.batches, self.masks):
             x = inputs.to(self.device)
-            loss_sum = ((self.model(x) - 2 * x).square() * (x != 0)).sum()
+            loss_sum = ((self.model(x) - 2 * x).square() * mask.to(self.device)).sum()
             (loss_sum / self.units).backward()
 
     def update(self):
